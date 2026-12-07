@@ -1,5 +1,28 @@
 use std::collections::HashSet;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TagSeparator {
+    #[default]
+    Semicolon,
+    CommaSpace,
+}
+
+impl TagSeparator {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Semicolon => ";",
+            Self::CommaSpace => ", ",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Semicolon => "; (semicolon)",
+            Self::CommaSpace => ", (comma + space)",
+        }
+    }
+}
+
 pub fn parse_tags(value: &str) -> Vec<String> {
     let normalized = value.replace("\\(", "(").replace("\\)", ")");
     let mut result = Vec::new();
@@ -13,12 +36,12 @@ pub fn parse_tags(value: &str) -> Vec<String> {
     result
 }
 
-pub fn format_tags(tags: &[String]) -> String {
+pub fn format_tags(tags: &[String], separator: TagSeparator) -> String {
     tags.iter()
         .map(|tag| tag.trim())
         .filter(|tag| !tag.is_empty())
         .collect::<Vec<_>>()
-        .join(";")
+        .join(separator.as_str())
 }
 
 pub fn parse_tag_input(value: &str) -> Vec<String> {
@@ -70,7 +93,20 @@ mod tests {
     #[test]
     fn semicolons_are_output_delimiters_and_commas_are_accepted_as_input() {
         assert_eq!(parse_tags("blue hair, 1girl;blue hair\nsmile"), ["blue hair", "1girl", "smile"]);
-        assert_eq!(format_tags(&parse_tags("blue hair,1girl")), "blue hair;1girl");
+        assert_eq!(format_tags(&parse_tags("blue hair,1girl"), TagSeparator::Semicolon), "blue hair;1girl");
+    }
+
+    #[test]
+    fn comma_space_separator_formats_tags_with_a_space_after_each_comma() {
+        assert_eq!(
+            format_tags(&parse_tags("blue hair;1girl;smile"), TagSeparator::CommaSpace),
+            "blue hair, 1girl, smile"
+        );
+    }
+
+    #[test]
+    fn default_separator_remains_semicolon() {
+        assert_eq!(TagSeparator::default(), TagSeparator::Semicolon);
     }
 
     #[test]

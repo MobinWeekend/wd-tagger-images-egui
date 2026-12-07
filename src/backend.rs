@@ -20,7 +20,7 @@ use ort::{
 };
 use reqwest::blocking::Client;
 
-use crate::tags::parse_tag_input;
+use crate::tags::{TagSeparator, parse_tag_input};
 use crate::worker::WorkerEvent;
 
 pub const MODEL_REPOSITORIES: &[&str] = &[
@@ -56,6 +56,7 @@ pub struct TaggerSettings {
     pub prepend: String,
     pub append: String,
     pub remove: String,
+    pub tag_separator: TagSeparator,
 }
 
 impl Default for TaggerSettings {
@@ -69,6 +70,7 @@ impl Default for TaggerSettings {
             prepend: String::new(),
             append: String::new(),
             remove: String::new(),
+            tag_separator: TagSeparator::Semicolon,
         }
     }
 }
@@ -105,6 +107,14 @@ fn cache_root() -> PathBuf {
         .unwrap_or_else(std::env::temp_dir)
         .join("wd-tagger-rust")
         .join("models")
+}
+
+/// Returns the on-disk directory used to cache a model repository.
+///
+/// Model repository names are selected from `MODEL_REPOSITORIES` in the UI,
+/// and are also used by `TaggerModel::load` when constructing download paths.
+pub fn model_directory(repo: &str) -> PathBuf {
+    cache_root().join(repo)
 }
 
 fn download_file(repo: &str, filename: &str, destination: &Path, tx: &Sender<WorkerEvent>) -> Result<()> {
@@ -151,12 +161,31 @@ fn download_file(repo: &str, filename: &str, destination: &Path, tx: &Sender<Wor
     Ok(())
 }
 
-fn parse_label(record: &StringRecord) -> Result<LabelIndex> {
-    let name = record.get(0).context("Missing tag name in selected_tags.csv")?;
-    let category = record.get(1).context("Missing tag category in selected_tags.csv")?
-        .parse::<u8>().context("Invalid tag category in selected_tags.csv")?;
+fn parse_label(record: &StringRecord, name_index: usize, category_index: usize) -> Result<LabelIndex> {
+    let name = record.get(name_index).context("Missing tag name in selected_tags.csv")?.trim();
+    if name.is_empty() {
+        bail!("Empty tag name in selected_tags.csv");
+    }
+    let category_text = record.get(category_index).context("Missing tag category in selected_tags.csv")?.trim();
+    let category = category_text.parse::<u8>().with_context(|| {
+        format!("Invalid tag category '{category_text}' in selected_tags.csv (expected an integer category ID)")
+    })?;
     let clean_name = if KAOMOJIS.contains(&name) { name.to_owned() } else { name.replace('_', " ") };
     Ok(LabelIndex { name: clean_name, category })
+}
+
+fn label_column_indices(headers: &StringRecord) -> Result<(usize, usize)> {
+    let header_index = |column: &str| {
+        headers.iter().position(|header| {
+            header.trim().trim_start_matches('\u{feff}').eq_ignore_ascii_case(column)
+        })
+    };
+    let name_index = header_index("name")
+        .or_else(|| header_index("tag"))
+        .context("selected_tags.csv is missing a 'name' column")?;
+    let category_index = header_index("category")
+        .context("selected_tags.csv is missing a 'category' column")?;
+    Ok((name_index, category_index))
 }
 
 // DirectML is used on Windows. The standard CPU execution provider remains
@@ -170,7 +199,7 @@ fn create_inference_session(
     tx: &Sender<WorkerEvent>,
 ) -> Result<(Session, bool)> {
     let directml_attempt = (|| -> Result<Session> {
-        let builder = Session::builder(environment)
+        let mut builder = Session::builder(environment)
             .map_err(|error| anyhow::anyhow!("Could not create ONNX session builder: {error}"))?
             .with_optimization_level(GraphOptimizationLevel::Level3)
             .map_err(|error| anyhow::anyhow!("Could not set ONNX graph optimization level: {error}"))?
@@ -235,7 +264,7 @@ fn create_inference_session(
 }
 
 fn create_cpu_session(model_path: &Path, environment: &Environment) -> Result<Session> {
-    let builder = Session::builder(environment)
+    let mut builder = Session::builder(environment)
         .map_err(|error| anyhow::anyhow!("Could not create ONNX CPU session builder: {error}"))?
         .with_optimization_level(GraphOptimizationLevel::Level3)
         .map_err(|error| anyhow::anyhow!("Could not set ONNX graph optimization level: {error}"))?
@@ -255,7 +284,7 @@ fn create_cpu_session(model_path: &Path, environment: &Environment) -> Result<Se
 impl TaggerModel {
     pub fn load(repo: &str, tx: &Sender<WorkerEvent>, environment: &Environment) -> Result<Self> {
         let repo = if repo.trim().is_empty() { DEFAULT_MODEL } else { repo };
-        let repo_dir = cache_root().join(repo);
+        let repo_dir = model_directory(repo);
         let model_path = repo_dir.join(MODEL_FILE);
         let labels_path = repo_dir.join(LABEL_FILE);
         let _ = tx.send(WorkerEvent::Progress(format!("Preparing model: {repo}")));
@@ -264,9 +293,18 @@ impl TaggerModel {
 
         let mut reader = csv::ReaderBuilder::new().has_headers(true).from_path(&labels_path)
             .with_context(|| format!("Could not read labels file {}", labels_path.display()))?;
+        let headers = reader.headers()
+            .with_context(|| format!("Could not read the header in {}", labels_path.display()))?
+            .clone();
+        // Current WaifuDiffusion label files use `tag_id,name,category,count`.
+        // Resolve columns by their header rather than assuming that name/category
+        // are the first two fields (the first field is normally a numeric tag ID).
+        let (name_index, category_index) = label_column_indices(&headers)?;
         let mut labels = Vec::new();
-        for record in reader.records() {
-            labels.push(parse_label(&record?)?);
+        for (row_index, record) in reader.records().enumerate() {
+            let record = record.with_context(|| format!("Could not read selected_tags.csv row {}", row_index + 2))?;
+            labels.push(parse_label(&record, name_index, category_index)
+                .with_context(|| format!("Invalid selected_tags.csv row {}", row_index + 2))?);
         }
         if labels.is_empty() { bail!("The model labels file is empty"); }
 
@@ -451,3 +489,45 @@ fn mcut_threshold(values: &[f32]) -> Option<f32> {
 }
 
 pub fn default_model() -> &'static str { DEFAULT_MODEL }
+
+#[cfg(test)]
+mod label_csv_tests {
+    use super::{label_column_indices, parse_label};
+    use csv::StringRecord;
+
+    fn record(fields: &[&str]) -> StringRecord {
+        let mut record = StringRecord::new();
+        for field in fields {
+            record.push_field(*field);
+        }
+        record
+    }
+
+    #[test]
+    fn parses_standard_waifu_diffusion_selected_tags_header() {
+        let headers = record(&["tag_id", "name", "category", "count"]);
+        let row = record(&["123", "blue_hair", "0", "456"]);
+        let (name_index, category_index) = label_column_indices(&headers).unwrap();
+        let label = parse_label(&row, name_index, category_index).unwrap();
+        assert_eq!(label.name, "blue hair");
+        assert_eq!(label.category, 0);
+    }
+
+    #[test]
+    fn finds_name_and_category_even_when_columns_are_reordered_or_case_varies() {
+        let headers = record(&["COUNT", "Category", "Name", "tag_id"]);
+        let row = record(&["4", "4", "1girl", "99"]);
+        let (name_index, category_index) = label_column_indices(&headers).unwrap();
+        let label = parse_label(&row, name_index, category_index).unwrap();
+        assert_eq!(label.name, "1girl");
+        assert_eq!(label.category, 4);
+    }
+
+    #[test]
+    fn reports_the_actual_invalid_category_value() {
+        let row = record(&["99", "1girl", "not-a-number", "4"]);
+        let error = parse_label(&row, 1, 2).unwrap_err().to_string();
+        assert!(error.contains("not-a-number"));
+        assert!(error.contains("integer category ID"));
+    }
+}

@@ -11,7 +11,7 @@ use anyhow::{Context, Result};
 
 use crate::{
     backend::{ImageTagResult, TaggerModel, TaggerSettings},
-    tags::{apply_prepend_append_remove, format_tags, parse_tags},
+    tags::{TagSeparator, apply_prepend_append_remove, format_tags, parse_tags},
 };
 
 #[derive(Debug)]
@@ -26,8 +26,15 @@ pub enum WorkerCommand {
         settings: TaggerSettings,
     },
     CaptureSignatures { files: Vec<PathBuf> },
-    OverwriteOriginals { items: Vec<(PathBuf, Vec<String>, crate::original_files::FileSignature)> },
-    ExportImagesZip { items: Vec<(PathBuf, Vec<String>, crate::original_files::FileSignature)>, destination: PathBuf },
+    OverwriteOriginals {
+        items: Vec<(PathBuf, Vec<String>, crate::original_files::FileSignature)>,
+        separator: TagSeparator,
+    },
+    ExportImagesZip {
+        items: Vec<(PathBuf, Vec<String>, crate::original_files::FileSignature)>,
+        destination: PathBuf,
+        separator: TagSeparator,
+    },
     ExportTextsZip { items: Vec<(PathBuf, String)>, destination: PathBuf },
     Shutdown,
 }
@@ -89,7 +96,7 @@ fn worker_loop(commands: Receiver<WorkerCommand>, events: Sender<WorkerEvent>) {
                 }).collect();
                 let _ = events.send(WorkerEvent::SignaturesDone(signatures));
             }
-            WorkerCommand::OverwriteOriginals { items } => {
+            WorkerCommand::OverwriteOriginals { items, separator } => {
                 let _ = events.send(WorkerEvent::Progress("Checking original files before overwrite…".into()));
                 let mut stale = Vec::new();
                 for (path, _, expected) in &items {
@@ -109,15 +116,15 @@ fn worker_loop(commands: Receiver<WorkerCommand>, events: Sender<WorkerEvent>) {
                     let result = if !crate::original_files::signature_matches(&path, &expected) {
                         Err(anyhow::anyhow!("File changed after batch verification; left untouched"))
                     } else {
-                        crate::metadata::write_image_tags_if_unchanged(&path, &tags, &expected)
+                        crate::metadata::write_image_tags_if_unchanged(&path, &tags, &expected, separator)
                             .and_then(|_| crate::original_files::file_signature(&path).map_err(anyhow::Error::from))
                     }.map_err(|error| format!("{error:#}"));
                     results.push((path, result));
                 }
                 let _ = events.send(WorkerEvent::OverwriteDone { results, preflight_error: None });
             }
-            WorkerCommand::ExportImagesZip { items, destination } => {
-                let result = export_images_zip(items, &destination).map_err(|error| format!("{error:#}"));
+            WorkerCommand::ExportImagesZip { items, destination, separator } => {
+                let result = export_images_zip(items, &destination, separator).map_err(|error| format!("{error:#}"));
                 let _ = events.send(WorkerEvent::ExportDone(result));
             }
             WorkerCommand::ExportTextsZip { items, destination } => {
@@ -175,7 +182,7 @@ fn process_texts(files: Vec<PathBuf>, settings: &TaggerSettings) -> Result<(Vec<
         match fs::read_to_string(&path).with_context(|| format!("Could not read {}", path.display())) {
             Ok(text) => {
                 let tags = apply_prepend_append_remove(&parse_tags(&text), &prepend, &append, &remove);
-                results.push((path, format_tags(&tags)));
+                results.push((path, format_tags(&tags, settings.tag_separator)));
             }
             Err(error) => errors.push(format!("{}: {error:#}", path.display())),
         }
@@ -189,7 +196,11 @@ fn unique_archive_name(path: &PathBuf, index: usize) -> String {
     format!("{:04}-{}", index + 1, file_name)
 }
 
-fn export_images_zip(items: Vec<(PathBuf, Vec<String>, crate::original_files::FileSignature)>, destination: &PathBuf) -> Result<PathBuf> {
+fn export_images_zip(
+    items: Vec<(PathBuf, Vec<String>, crate::original_files::FileSignature)>,
+    destination: &PathBuf,
+    separator: TagSeparator,
+) -> Result<PathBuf> {
     use zip::write::SimpleFileOptions;
     let stale = items.iter().filter(|(path, _, expected)| !crate::original_files::signature_matches(path, expected))
         .map(|(path, _, _)| path.display().to_string()).collect::<Vec<_>>();
@@ -210,7 +221,7 @@ fn export_images_zip(items: Vec<(PathBuf, Vec<String>, crate::original_files::Fi
             if copied_signature.size != expected.size || copied_signature.sha256 != expected.sha256 {
                 anyhow::bail!("Source changed while it was being copied: {}", original.display());
             }
-            crate::metadata::write_image_tags(&staged, tags).with_context(|| format!("Could not tag {}", original.display()))?;
+            crate::metadata::write_image_tags(&staged, tags, separator).with_context(|| format!("Could not tag {}", original.display()))?;
             archive.start_file(unique_archive_name(original, index), options)?;
             let mut input = fs::File::open(&staged)?;
             std::io::copy(&mut input, &mut archive)?;

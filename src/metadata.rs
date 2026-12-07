@@ -15,6 +15,7 @@ use sha2::{Digest, Sha256};
 use xmltree::{Element, Namespace, XMLNode};
 
 use crate::original_files::FileSignature;
+use crate::tags::TagSeparator;
 
 const XMP_HEADER: &[u8] = b"http://ns.adobe.com/xap/1.0/\0";
 const XMP_NS: &str = "adobe:ns:meta/";
@@ -381,7 +382,7 @@ fn png_chunk(kind: &[u8; 4], payload: &[u8]) -> Result<Vec<u8>> {
     Ok(output)
 }
 
-fn write_png(data: &[u8], tags: &[String]) -> Result<Vec<u8>> {
+fn write_png(data: &[u8], tags: &[String], separator: TagSeparator) -> Result<Vec<u8>> {
     const SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
     if !data.starts_with(SIGNATURE) { bail!("Invalid PNG file signature"); }
     let mut chunks: Vec<([u8; 4], Vec<u8>)> = Vec::new();
@@ -408,7 +409,7 @@ fn write_png(data: &[u8], tags: &[String]) -> Result<Vec<u8>> {
     let xmp = xmp_packet(tags, None);
     let mut xmp_payload = b"XML:com.adobe.xmp\0\0\0\0\0".to_vec();
     xmp_payload.extend_from_slice(&xmp);
-    let text_payload = format!("Tags\0{}", tags.join(";"));
+    let text_payload = format!("Tags\0{}", tags.join(separator.as_str()));
 
     let mut output = SIGNATURE.to_vec();
     for (kind, payload) in chunks {
@@ -551,15 +552,25 @@ fn atomic_replace(temp: &Path, destination: &Path) -> io::Result<()> {
     if result == 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
 }
 
-pub fn write_image_tags(path: &Path, tags: &[String]) -> Result<()> {
-    write_image_tags_inner(path, tags, None)
+pub fn write_image_tags(path: &Path, tags: &[String], separator: TagSeparator) -> Result<()> {
+    write_image_tags_inner(path, tags, None, separator)
 }
 
-pub fn write_image_tags_if_unchanged(path: &Path, tags: &[String], expected: &FileSignature) -> Result<()> {
-    write_image_tags_inner(path, tags, Some(expected))
+pub fn write_image_tags_if_unchanged(
+    path: &Path,
+    tags: &[String],
+    expected: &FileSignature,
+    separator: TagSeparator,
+) -> Result<()> {
+    write_image_tags_inner(path, tags, Some(expected), separator)
 }
 
-fn write_image_tags_inner(path: &Path, tags: &[String], expected: Option<&FileSignature>) -> Result<()> {
+fn write_image_tags_inner(
+    path: &Path,
+    tags: &[String],
+    expected: Option<&FileSignature>,
+    separator: TagSeparator,
+) -> Result<()> {
     if !path.is_file() { bail!("Image file does not exist: {}", path.display()); }
     let extension = path.extension().and_then(|ext| ext.to_str()).unwrap_or("").to_ascii_lowercase();
     let clean = clean_tags(tags);
@@ -572,7 +583,7 @@ fn write_image_tags_inner(path: &Path, tags: &[String], expected: Option<&FileSi
     }
     let updated = match extension.as_str() {
         "jpg" | "jpeg" | "jpe" => write_jpeg(&original, &clean)?,
-        "png" => write_png(&original, &clean)?,
+        "png" => write_png(&original, &clean, separator)?,
         "tif" | "tiff" => write_tiff(&original, &clean)?,
         "webp" => write_webp(&original, &clean)?,
         _ => return Err(UnsupportedImageMetadataError(if extension.is_empty() { "Unknown format".into() } else { format!(".{extension}") }).into()),
@@ -583,6 +594,10 @@ fn write_image_tags_inner(path: &Path, tags: &[String], expected: Option<&FileSi
         let mut file = OpenOptions::new().write(true).create_new(true).open(&temp)?;
         file.write_all(&updated)?;
         file.sync_all()?;
+        // ReplaceFileW opens the replacement file without sharing permissions.
+        // Close our own writer before asking Windows to replace the original;
+        // otherwise this process causes ERROR_SHARING_VIOLATION (os error 32).
+        drop(file);
         if let Ok(metadata) = fs::metadata(path) {
             fs::set_permissions(&temp, metadata.permissions())?;
         }
@@ -623,5 +638,22 @@ mod tests {
     fn xpkeywords_is_utf16le_semicolon_separated() {
         let value = xpkeywords_value(&["blue hair".into(), "1girl".into()]);
         assert_eq!(String::from_utf16(&value.chunks_exact(2).take(value.len() / 2 - 1).map(|p| u16::from_le_bytes([p[0], p[1]])).collect::<Vec<_>>()).unwrap(), "blue hair;1girl");
+    }
+
+    // ReplaceFileW opens its replacement file without sharing permissions.
+    // Keep this integration test Windows-only so it catches regressions where
+    // write_image_tags tries to replace the original before closing its temp writer.
+    #[cfg(windows)]
+    #[test]
+    fn overwriting_jpeg_closes_temporary_file_before_replacement() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("minimal.jpg");
+        // Minimal JPEG marker sequence that reaches the SOS insertion path.
+        std::fs::write(&path, [0xFF, 0xD8, 0xFF, 0xDA, 0x00, 0x02]).unwrap();
+
+        write_image_tags(&path, &["1girl".to_owned()], TagSeparator::Semicolon).unwrap();
+
+        let updated = std::fs::read(path).unwrap();
+        assert!(updated.windows(XMP_HEADER.len()).any(|window| window == XMP_HEADER));
     }
 }

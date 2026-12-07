@@ -8,10 +8,10 @@ use eframe::egui::{self, ColorImage, TextureHandle, TextureOptions};
 const PREVIEW_MAX_DIMENSION: u32 = 256;
 
 use crate::{
-    backend::{default_model, ImageTagResult, MODEL_REPOSITORIES, TaggerSettings},
+    backend::{default_model, model_directory, ImageTagResult, MODEL_REPOSITORIES, TaggerSettings},
     categories::classify_tags,
     original_files::{FileSignature, collect_image_files, is_supported_image},
-    tags::{format_tags, parse_tags},
+    tags::{TagSeparator, format_tags, parse_tags},
     worker::{WorkerCommand, WorkerEvent, WorkerHandle},
 };
 
@@ -57,6 +57,68 @@ pub struct WdTaggerApp {
     last_errors: Vec<String>,
     show_overwrite_dialog: bool,
     overwrite_acknowledged: bool,
+}
+
+fn open_directory(path: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(path)?;
+
+    #[cfg(target_os = "windows")]
+    {
+        // Use the Windows Shell's explicit `explore` verb instead of starting
+        // explorer.exe directly. Explorer is a single-instance shell process;
+        // launching it as a child process can succeed while the shell ignores
+        // the supplied argument and leaves the user at its default location.
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::{
+            UI::{
+                Shell::ShellExecuteW,
+                WindowsAndMessaging::SW_SHOWNORMAL,
+            },
+        };
+
+        let operation: Vec<u16> = "explore".encode_utf16().chain(std::iter::once(0)).collect();
+        let target: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+
+        // ShellExecuteW returns an HINSTANCE-compatible value. Values <= 32
+        // are documented Win32/Shell error codes, not successful launches.
+        let result = unsafe {
+            ShellExecuteW(
+                std::ptr::null_mut(),
+                operation.as_ptr(),
+                target.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        if (result as isize) <= 32 {
+            return Err(std::io::Error::other(format!(
+                "Windows could not open the model folder (ShellExecuteW code {})",
+                result as isize
+            )));
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open").arg(path).spawn()?;
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        std::process::Command::new("xdg-open").arg(path).spawn()?;
+    }
+
+    #[cfg(not(any(windows, unix)))]
+    {
+        let _ = path;
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "opening folders is not supported on this platform",
+        ));
+    }
+
+    Ok(())
 }
 
 impl WdTaggerApp {
@@ -207,7 +269,7 @@ impl WdTaggerApp {
         self.tag_editor = self.images.iter()
             .find(|entry| entry.path == path)
             .and_then(|entry| entry.result.as_ref())
-            .map(|result| format_tags(&result.tags))
+            .map(|result| format_tags(&result.tags, self.settings.tag_separator))
             .unwrap_or_default();
     }
 
@@ -391,7 +453,9 @@ impl WdTaggerApp {
             }
         }
         if let Some(index) = self.active_image_index() {
-            if let Some(result) = &self.images[index].result { self.tag_editor = format_tags(&result.tags); }
+            if let Some(result) = &self.images[index].result {
+                self.tag_editor = format_tags(&result.tags, self.settings.tag_separator);
+            }
         }
         self.status = format!("Batch edit applied to {} image(s).", indexes.len());
     }
@@ -450,6 +514,11 @@ impl WdTaggerApp {
     }
 
     fn show_settings(&mut self, ui: &mut egui::Ui) {
+        let previous_separator = self.settings.tag_separator;
+        let rule_hint = match self.settings.tag_separator {
+            TagSeparator::Semicolon => "tag; another tag",
+            TagSeparator::CommaSpace => "tag, another tag",
+        };
         egui::CollapsingHeader::new("Model and tagging settings")
             .default_open(false)
             .show(ui, |ui| {
@@ -464,6 +533,24 @@ impl WdTaggerApp {
                             }
                         });
                 });
+                let model_folder = model_directory(&self.model_repo);
+                ui.horizontal_wrapped(|ui| {
+                    if ui.button("Open model folder").clicked() {
+                        match open_directory(&model_folder) {
+                            Ok(()) => {
+                                self.status = format!("Opened model folder: {}", model_folder.display());
+                            }
+                            Err(error) => {
+                                self.status = format!("Could not open model folder: {error}");
+                            }
+                        }
+                    }
+                    ui.label(
+                        egui::RichText::new(model_folder.display().to_string())
+                            .small()
+                            .weak(),
+                    );
+                });
                 ui.columns(2, |columns| {
                     columns[0].add(egui::Slider::new(&mut self.settings.general_threshold, 0.0..=1.0).text("General threshold"));
                     columns[1].add(egui::Slider::new(&mut self.settings.character_threshold, 0.0..=1.0).text("Character threshold"));
@@ -475,18 +562,48 @@ impl WdTaggerApp {
                 });
                 ui.horizontal(|ui| {
                     ui.label("Prepend");
-                    ui.add(egui::TextEdit::singleline(&mut self.settings.prepend).hint_text("tag; another tag").desired_width(ui.available_width()));
+                    ui.add(egui::TextEdit::singleline(&mut self.settings.prepend).hint_text(rule_hint).desired_width(ui.available_width()));
                 });
                 ui.horizontal(|ui| {
                     ui.label("Append");
-                    ui.add(egui::TextEdit::singleline(&mut self.settings.append).hint_text("tag; another tag").desired_width(ui.available_width()));
+                    ui.add(egui::TextEdit::singleline(&mut self.settings.append).hint_text(rule_hint).desired_width(ui.available_width()));
                 });
                 ui.horizontal(|ui| {
                     ui.label("Remove");
-                    ui.add(egui::TextEdit::singleline(&mut self.settings.remove).hint_text("tag; another tag").desired_width(ui.available_width()));
+                    ui.add(egui::TextEdit::singleline(&mut self.settings.remove).hint_text(rule_hint).desired_width(ui.available_width()));
                 });
+                ui.horizontal(|ui| {
+                    ui.label("Tag separator");
+                    egui::ComboBox::from_id_salt("wd-tag-separator")
+                        .selected_text(self.settings.tag_separator.label())
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(
+                                &mut self.settings.tag_separator,
+                                TagSeparator::Semicolon,
+                                TagSeparator::Semicolon.label(),
+                            );
+                            ui.selectable_value(
+                                &mut self.settings.tag_separator,
+                                TagSeparator::CommaSpace,
+                                TagSeparator::CommaSpace.label(),
+                            );
+                        });
+                });
+                ui.label(egui::RichText::new("Controls editor text, TXT exports, and the PNG Tags text field. XMP keywords remain separate values; Windows XPKeywords retains its standard semicolon delimiter.").small().weak());
                 ui.label(egui::RichText::new("The first run downloads the ONNX model and label CSV into your user cache.").small().weak());
             });
+
+        if previous_separator != self.settings.tag_separator {
+            let separator = self.settings.tag_separator;
+            self.tag_editor = format_tags(&parse_tags(&self.tag_editor), separator);
+            self.batch_editor = format_tags(&parse_tags(&self.batch_editor), separator);
+            self.text_editor = format_tags(&parse_tags(&self.text_editor), separator);
+            for entry in &mut self.texts {
+                if let Some(output) = &mut entry.output {
+                    *output = format_tags(&parse_tags(output), separator);
+                }
+            }
+        }
     }
 
     fn show_image_queue(&mut self, root_ui: &mut egui::Ui) {
@@ -519,27 +636,30 @@ impl WdTaggerApp {
                 });
                 ui.separator();
                 ui.label(format!("{} image(s) · {} selected", self.images.len(), self.selected_images.len()));
-                egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                    for index in 0..self.images.len() {
-                        let path = self.images[index].path.clone();
-                        let selected = self.selected_images.contains(&path);
-                        let active = self.active_image.as_ref() == Some(&path);
-                        let tagged = self.images[index].result.is_some();
-                        let signature_ok = self.images[index].signature.is_some();
-                        ui.horizontal(|ui| {
-                            let mut checked = selected;
-                            if ui.checkbox(&mut checked, "").changed() {
-                                if checked { self.selected_images.insert(path.clone()); }
-                                else { self.selected_images.remove(&path); }
-                            }
-                            let label = path.file_name().unwrap_or_default().to_string_lossy();
-                            let prefix = if tagged { "● " } else if signature_ok { "○ " } else { "◌ " };
-                            if ui.selectable_label(active, format!("{prefix}{label}")).clicked() {
-                                self.activate_image(path.clone());
-                            }
-                        });
-                    }
-                });
+                egui::ScrollArea::vertical()
+                    .id_salt("wd-image-queue-scroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        for index in 0..self.images.len() {
+                            let path = self.images[index].path.clone();
+                            let selected = self.selected_images.contains(&path);
+                            let active = self.active_image.as_ref() == Some(&path);
+                            let tagged = self.images[index].result.is_some();
+                            let signature_ok = self.images[index].signature.is_some();
+                            ui.horizontal(|ui| {
+                                let mut checked = selected;
+                                if ui.checkbox(&mut checked, "").changed() {
+                                    if checked { self.selected_images.insert(path.clone()); }
+                                    else { self.selected_images.remove(&path); }
+                                }
+                                let label = path.file_name().unwrap_or_default().to_string_lossy();
+                                let prefix = if tagged { "● " } else if signature_ok { "○ " } else { "◌ " };
+                                if ui.selectable_label(active, format!("{prefix}{label}")).clicked() {
+                                    self.activate_image(path.clone());
+                                }
+                            });
+                        }
+                    });
                 ui.separator();
                 ui.label(egui::RichText::new("Drop image files or folders anywhere in this window to add them.").small().weak());
             });
@@ -570,25 +690,28 @@ impl WdTaggerApp {
                 }
                 ui.separator();
                 ui.label(format!("{} text file(s) · {} selected", self.texts.len(), self.selected_texts.len()));
-                egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                    for index in 0..self.texts.len() {
-                        let path = self.texts[index].path.clone();
-                        let selected = self.selected_texts.contains(&path);
-                        let active = self.active_text.as_ref() == Some(&path);
-                        let processed = self.texts[index].output.is_some();
-                        ui.horizontal(|ui| {
-                            let mut checked = selected;
-                            if ui.checkbox(&mut checked, "").changed() {
-                                if checked { self.selected_texts.insert(path.clone()); }
-                                else { self.selected_texts.remove(&path); }
-                            }
-                            let prefix = if processed { "● " } else { "○ " };
-                            if ui.selectable_label(active, format!("{prefix}{}", path.file_name().unwrap_or_default().to_string_lossy())).clicked() {
-                                self.activate_text(path.clone());
-                            }
-                        });
-                    }
-                });
+                egui::ScrollArea::vertical()
+                    .id_salt("wd-text-queue-scroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        for index in 0..self.texts.len() {
+                            let path = self.texts[index].path.clone();
+                            let selected = self.selected_texts.contains(&path);
+                            let active = self.active_text.as_ref() == Some(&path);
+                            let processed = self.texts[index].output.is_some();
+                            ui.horizontal(|ui| {
+                                let mut checked = selected;
+                                if ui.checkbox(&mut checked, "").changed() {
+                                    if checked { self.selected_texts.insert(path.clone()); }
+                                    else { self.selected_texts.remove(&path); }
+                                }
+                                let prefix = if processed { "● " } else { "○ " };
+                                if ui.selectable_label(active, format!("{prefix}{}", path.file_name().unwrap_or_default().to_string_lossy())).clicked() {
+                                    self.activate_text(path.clone());
+                                }
+                            });
+                        }
+                    });
                 ui.separator();
                 ui.label(egui::RichText::new("Drop TXT files or folders anywhere in this window.").small().weak());
             });
@@ -630,11 +753,13 @@ impl WdTaggerApp {
                 self.show_image_inspector(&mut columns[1]);
             });
         } else {
-            egui::ScrollArea::vertical().show(ui, |ui| {
-                self.show_preview(ctx, ui);
-                ui.separator();
-                self.show_image_inspector(ui);
-            });
+            egui::ScrollArea::vertical()
+                .id_salt("wd-image-workspace-scroll")
+                .show(ui, |ui| {
+                    self.show_preview(ctx, ui);
+                    ui.separator();
+                    self.show_image_inspector(ui);
+                });
         }
     }
 
@@ -642,9 +767,12 @@ impl WdTaggerApp {
         if let Some(path) = self.active_image.clone() {
             self.ensure_preview(ctx, &path);
             if let Some((_, texture)) = &self.preview {
-                egui::ScrollArea::both().auto_shrink([true, true]).show(ui, |ui| {
-                    ui.image((texture.id(), texture.resolution_vec2()));
-                });
+                egui::ScrollArea::both()
+                    .id_salt("wd-image-preview-scroll")
+                    .auto_shrink([true, true])
+                    .show(ui, |ui| {
+                        ui.image((texture.id(), texture.resolution_vec2()));
+                    });
             }
         } else {
             ui.centered_and_justified(|ui| {
@@ -679,18 +807,21 @@ impl WdTaggerApp {
                         }
                     });
                 let (groups, unclassified) = classify_tags(&result.tags);
-                egui::ScrollArea::vertical().max_height(210.0).show(ui, |ui| {
-                    for group in groups {
-                        egui::CollapsingHeader::new(format!("{} ({})", group.name, group.tags.len()))
-                            .default_open(false)
-                            .show(ui, |ui| { ui.label(group.tags.join("; ")); });
-                    }
-                    if !unclassified.is_empty() {
-                        egui::CollapsingHeader::new(format!("Unclassified ({})", unclassified.len()))
-                            .default_open(false)
-                            .show(ui, |ui| { ui.label(unclassified.join("; ")); });
-                    }
-                });
+                egui::ScrollArea::vertical()
+                    .id_salt("wd-generated-tag-groups-scroll")
+                    .max_height(210.0)
+                    .show(ui, |ui| {
+                        for group in groups {
+                            egui::CollapsingHeader::new(format!("{} ({})", group.name, group.tags.len()))
+                                .default_open(false)
+                                .show(ui, |ui| { ui.label(format_tags(&group.tags, self.settings.tag_separator)); });
+                        }
+                        if !unclassified.is_empty() {
+                            egui::CollapsingHeader::new(format!("Unclassified ({})", unclassified.len()))
+                                .default_open(false)
+                                .show(ui, |ui| { ui.label(format_tags(&unclassified, self.settings.tag_separator)); });
+                        }
+                    });
             } else {
                 ui.label("No generated tags for the active image yet.");
             }
@@ -700,10 +831,14 @@ impl WdTaggerApp {
 
         ui.separator();
         ui.label("Edit tags");
+        let tag_hint = match self.settings.tag_separator {
+            TagSeparator::Semicolon => "tag; another tag; 1girl; blue hair",
+            TagSeparator::CommaSpace => "tag, another tag, 1girl, blue hair",
+        };
         ui.add(egui::TextEdit::multiline(&mut self.tag_editor)
             .desired_rows(5)
             .desired_width(f32::INFINITY)
-            .hint_text("tag; another tag; 1girl; blue hair"));
+            .hint_text(tag_hint));
         if ui.button("Apply edits to active image").clicked() { self.apply_editor(); }
 
         ui.separator();
@@ -714,7 +849,10 @@ impl WdTaggerApp {
             });
             ui.add(egui::TextEdit::singleline(&mut self.batch_editor)
                 .desired_width(f32::INFINITY)
-                .hint_text("tag; another tag"));
+                .hint_text(match self.settings.tag_separator {
+                    TagSeparator::Semicolon => "tag; another tag",
+                    TagSeparator::CommaSpace => "tag, another tag",
+                }));
             let target = if self.selected_images.is_empty() { "all tagged images" } else { "selected tagged images" };
             ui.label(format!("Target: {target}"));
             if ui.button("Apply batch edit").clicked() { self.apply_batch_edit(); }
@@ -793,7 +931,10 @@ impl WdTaggerApp {
                 self.busy = true;
                 self.progress = 0.0;
                 self.status = "Verifying and overwriting original files…".into();
-                if self.worker.commands.send(WorkerCommand::OverwriteOriginals { items }).is_err() {
+                if self.worker.commands.send(WorkerCommand::OverwriteOriginals {
+                    items,
+                    separator: self.settings.tag_separator,
+                }).is_err() {
                     self.busy = false;
                     self.status = "The background worker is not available.".into();
                 }
@@ -822,7 +963,11 @@ impl WdTaggerApp {
         self.busy = true;
         self.progress = 0.0;
         self.status = "Creating updated image copies ZIP…".into();
-        if self.worker.commands.send(WorkerCommand::ExportImagesZip { items, destination }).is_err() {
+        if self.worker.commands.send(WorkerCommand::ExportImagesZip {
+            items,
+            destination,
+            separator: self.settings.tag_separator,
+        }).is_err() {
             self.busy = false;
             self.status = "The background worker is not available.".into();
         }
@@ -837,7 +982,9 @@ impl WdTaggerApp {
         let items = indexes.into_iter().map(|index| {
             let entry = &self.images[index];
             let output_path = entry.path.with_extension("txt");
-            let output = entry.result.as_ref().map(|result| format_tags(&result.tags)).unwrap_or_default();
+            let output = entry.result.as_ref()
+                .map(|result| format_tags(&result.tags, self.settings.tag_separator))
+                .unwrap_or_default();
             (output_path, output)
         }).collect::<Vec<_>>();
         let Some(destination) = rfd::FileDialog::new().set_file_name("image-tags.zip").add_filter("ZIP archive", &["zip"]).save_file() else { return; };
@@ -874,7 +1021,16 @@ impl WdTaggerApp {
             .show(ctx, |ui| {
                 ui.label("This writes the generated tags into the metadata of the exact image files you imported.");
                 ui.label("The image pixel data is not re-encoded. Each file is replaced atomically, and all files are fingerprint-checked before the batch begins.");
-                ui.colored_label(egui::Color32::YELLOW, "This changes files on disk. Keep a backup of important images.");
+                let warning_color = if ui.visuals().dark_mode {
+                    egui::Color32::from_rgb(255, 190, 75)
+                } else {
+                    egui::Color32::from_rgb(145, 75, 0)
+                };
+                ui.label(
+                    egui::RichText::new("This changes files on disk. Keep a backup of important images.")
+                        .color(warning_color)
+                        .strong(),
+                );
                 ui.checkbox(&mut self.overwrite_acknowledged, "I understand that the original files will be modified.");
                 ui.horizontal(|ui| {
                     if ui.add_enabled(self.overwrite_acknowledged && !self.busy, egui::Button::new("Overwrite originals")).clicked() {
@@ -925,7 +1081,15 @@ impl eframe::App for WdTaggerApp {
                 ui.label(&self.status);
                 if self.busy { ui.add(egui::ProgressBar::new(self.progress).desired_width(140.0)); }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(format!("Inference: {}", self.inference_backend));
+                    let (label, color) = if self.inference_backend.starts_with("DirectML") {
+                        ("● DirectML GPU", egui::Color32::from_rgb(105, 220, 145))
+                    } else if self.inference_backend.starts_with("CPU") {
+                        ("● CPU", egui::Color32::from_rgb(175, 185, 200))
+                    } else {
+                        ("● Inference not initialized", egui::Color32::GRAY)
+                    };
+                    ui.label(egui::RichText::new(label).color(color).strong())
+                        .on_hover_text(self.inference_backend.as_str());
                 });
             });
         });
