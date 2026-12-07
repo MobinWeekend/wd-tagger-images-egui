@@ -22,6 +22,12 @@ const XMP_NS: &str = "adobe:ns:meta/";
 const RDF_NS: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#";
 const DC_NS: &str = "http://purl.org/dc/elements/1.1/";
 const MICROSOFT_PHOTO_NS: &str = "http://ns.microsoft.com/photo/1.2/";
+const PHOTOSHOP_APP13_HEADER: &[u8] = b"Photoshop 3.0\0";
+const IPTC_RESOURCE_ID: u16 = 0x0404;
+const TIFF_IPTC_TAG: u16 = 33723;
+const TIFF_PHOTOSHOP_IRB_TAG: u16 = 34377;
+const WINDOWS_LEGACY_KEYWORDS_TAG: u16 = 18247;
+const WINDOWS_XPKEYWORDS_TAG: u16 = 40094;
 
 #[derive(Debug, thiserror::Error)]
 #[error("{0} is not supported for lossless metadata writing. Supported formats: JPEG, PNG, classic TIFF and WebP.")]
@@ -126,6 +132,20 @@ fn xmp_packet(tags: &[String], existing: Option<&[u8]>) -> Vec<u8> {
         "MicrosoftPhoto",
         tags,
     );
+    replace_keyword_property(
+        description,
+        "LastKeywordIPTC",
+        MICROSOFT_PHOTO_NS,
+        "MicrosoftPhoto",
+        tags,
+    );
+    replace_keyword_property(
+        description,
+        "LastKeywordIPTC_TIFF_IRB",
+        MICROSOFT_PHOTO_NS,
+        "MicrosoftPhoto",
+        tags,
+    );
 
     let mut output = Vec::new();
     if root.write(&mut output).is_err() {
@@ -148,6 +168,20 @@ fn fresh_xmp_packet(tags: &[String]) -> Vec<u8> {
         "MicrosoftPhoto",
         tags,
     );
+    replace_keyword_property(
+        &mut description,
+        "LastKeywordIPTC",
+        MICROSOFT_PHOTO_NS,
+        "MicrosoftPhoto",
+        tags,
+    );
+    replace_keyword_property(
+        &mut description,
+        "LastKeywordIPTC_TIFF_IRB",
+        MICROSOFT_PHOTO_NS,
+        "MicrosoftPhoto",
+        tags,
+    );
     rdf.children.push(XMLNode::Element(description));
     root.children.push(XMLNode::Element(rdf));
     let mut output = Vec::new();
@@ -163,6 +197,196 @@ fn xpkeywords_value(tags: &[String]) -> Vec<u8> {
     }
     output.extend_from_slice(&[0, 0]);
     output
+}
+
+/// Encode Windows-compatible IPTC-IIM keyword records. Dataset 1:90 declares
+/// UTF-8 so non-ASCII tags survive round-trips through metadata-aware apps.
+fn iptc_iim_keywords(tags: &[String]) -> Result<Vec<u8>> {
+    fn push_record(output: &mut Vec<u8>, record: u8, dataset: u8, value: &[u8]) -> Result<()> {
+        if value.len() > 0x7fff {
+            bail!("An IPTC keyword exceeds the 32767-byte dataset limit");
+        }
+        output.extend_from_slice(&[0x1c, record, dataset]);
+        output.extend_from_slice(&(value.len() as u16).to_be_bytes());
+        output.extend_from_slice(value);
+        Ok(())
+    }
+
+    let mut output = Vec::new();
+    // IPTC-IIM DataSet 1:90 declares UTF-8. Because this block also contains
+    // Application Record (Record 2) data, the IPTC-IIM specification requires
+    // the mandatory Record Version DataSet 2:00 before the other Record 2
+    // datasets. Without it, Windows WIC rejects the Photoshop APP13 metadata
+    // block with WINCODEC_ERR_BADMETADATAHEADER (0x88982F63).
+    push_record(&mut output, 1, 90, b"\x1b%G")?;
+    push_record(&mut output, 2, 0, &[0x00, 0x04])?; // Record Version 4
+    for tag in tags {
+        push_record(&mut output, 2, 25, tag.as_bytes())?;
+    }
+    Ok(output)
+}
+
+fn photoshop_iptc_resource(iptc: &[u8]) -> Result<Vec<u8>> {
+    if iptc.len() > u32::MAX as usize {
+        bail!("IPTC metadata is too large for a Photoshop resource");
+    }
+    let mut output = Vec::with_capacity(PHOTOSHOP_APP13_HEADER.len() + iptc.len() + 16);
+    output.extend_from_slice(PHOTOSHOP_APP13_HEADER);
+    output.extend_from_slice(b"8BIM");
+    output.extend_from_slice(&IPTC_RESOURCE_ID.to_be_bytes());
+    output.extend_from_slice(&[0, 0]); // empty even-sized Pascal name
+    output.extend_from_slice(&(iptc.len() as u32).to_be_bytes());
+    output.extend_from_slice(iptc);
+    if iptc.len() & 1 != 0 { output.push(0); }
+    Ok(output)
+}
+
+/// Replace every old IPTC resource, retaining all other Photoshop APP13
+/// resources unchanged. A malformed APP13 block is rejected rather than lost.
+fn replace_photoshop_iptc_resource(payload: &[u8], replacement: Option<&[u8]>) -> Result<Option<Vec<u8>>> {
+    if !payload.starts_with(PHOTOSHOP_APP13_HEADER) { return Ok(None); }
+    let mut output = PHOTOSHOP_APP13_HEADER.to_vec();
+    let mut offset = PHOTOSHOP_APP13_HEADER.len();
+    while offset < payload.len() {
+        let start = offset;
+        if payload.len() - offset < 7 || &payload[offset..offset + 4] != b"8BIM" {
+            bail!("Malformed Photoshop APP13 image-resource block; refusing to discard existing metadata");
+        }
+        let resource_id = u16::from_be_bytes([payload[offset + 4], payload[offset + 5]]);
+        offset += 6;
+        let name_len = payload[offset] as usize;
+        offset += 1 + name_len;
+        if offset > payload.len() { bail!("Truncated Photoshop resource name"); }
+        if (1 + name_len) & 1 != 0 { offset += 1; }
+        if offset + 4 > payload.len() { bail!("Truncated Photoshop resource size"); }
+        let data_len = u32::from_be_bytes(payload[offset..offset + 4].try_into()?) as usize;
+        offset += 4;
+        let data_end = offset.checked_add(data_len).context("Photoshop resource data overflow")?;
+        if data_end > payload.len() { bail!("Truncated Photoshop resource data"); }
+        offset = data_end + (data_len & 1);
+        if offset > payload.len() { bail!("Truncated Photoshop resource padding"); }
+        if resource_id != IPTC_RESOURCE_ID {
+            output.extend_from_slice(&payload[start..offset]);
+        }
+    }
+    if let Some(iptc) = replacement {
+        let resource = photoshop_iptc_resource(iptc)?;
+        output.extend_from_slice(&resource[PHOTOSHOP_APP13_HEADER.len()..]);
+    }
+    if output.len() == PHOTOSHOP_APP13_HEADER.len() { Ok(Some(Vec::new())) } else { Ok(Some(output)) }
+}
+
+fn parse_iptc_iim_keywords(data: &[u8]) -> Result<Vec<String>> {
+    let mut offset = 0usize;
+    let mut utf8 = false;
+    let mut tags = Vec::new();
+    while offset < data.len() && data[offset] == 0x1c {
+        if offset + 5 > data.len() { bail!("Truncated IPTC-IIM dataset header"); }
+        let record = data[offset + 1];
+        let dataset = data[offset + 2];
+        let length_field = u16::from_be_bytes([data[offset + 3], data[offset + 4]]);
+        offset += 5;
+        let length = if length_field & 0x8000 == 0 {
+            length_field as usize
+        } else {
+            let length_bytes = (length_field & 0x7fff) as usize;
+            if length_bytes == 0 || length_bytes > 4 || offset + length_bytes > data.len() {
+                bail!("Invalid extended IPTC-IIM dataset length");
+            }
+            let mut value = 0usize;
+            for byte in &data[offset..offset + length_bytes] {
+                value = value.checked_shl(8).and_then(|v| v.checked_add(*byte as usize))
+                    .context("IPTC-IIM dataset length overflow")?;
+            }
+            offset += length_bytes;
+            value
+        };
+        let end = offset.checked_add(length).context("IPTC-IIM data length overflow")?;
+        if end > data.len() { bail!("Truncated IPTC-IIM dataset"); }
+        let value = &data[offset..end];
+        if record == 1 && dataset == 90 && value == b"\x1b%G" { utf8 = true; }
+        if record == 2 && dataset == 25 {
+            tags.push(if utf8 {
+                String::from_utf8(value.to_vec()).context("IPTC keyword is not valid UTF-8")?
+            } else {
+                value.iter().map(|byte| char::from(*byte)).collect()
+            });
+        }
+        offset = end;
+    }
+    Ok(tags)
+}
+
+fn iptc_iim_consumed_length(data: &[u8]) -> Result<usize> {
+    let mut offset = 0usize;
+    while offset < data.len() && data[offset] == 0x1c {
+        if offset + 5 > data.len() { bail!("Truncated IPTC-IIM dataset header"); }
+        let length_field = u16::from_be_bytes([data[offset + 3], data[offset + 4]]);
+        offset += 5;
+        let length = if length_field & 0x8000 == 0 {
+            length_field as usize
+        } else {
+            let count = (length_field & 0x7fff) as usize;
+            if count == 0 || count > 4 || offset + count > data.len() { bail!("Invalid extended IPTC-IIM dataset length"); }
+            let mut size = 0usize;
+            for byte in &data[offset..offset + count] {
+                size = size.checked_shl(8).and_then(|v| v.checked_add(*byte as usize))
+                    .context("IPTC-IIM dataset length overflow")?;
+            }
+            offset += count;
+            size
+        };
+        offset = offset.checked_add(length).context("IPTC-IIM data length overflow")?;
+        if offset > data.len() { bail!("Truncated IPTC-IIM dataset"); }
+    }
+    if offset == 0 { bail!("TIFF IPTC block contains no IPTC-IIM datasets"); }
+    Ok(offset)
+}
+
+fn parse_photoshop_iptc_keywords(payload: &[u8]) -> Result<Option<Vec<String>>> {
+    if !payload.starts_with(PHOTOSHOP_APP13_HEADER) { return Ok(None); }
+    let mut offset = PHOTOSHOP_APP13_HEADER.len();
+    let mut result = Vec::new();
+    while offset < payload.len() {
+        if payload.len() - offset < 7 || &payload[offset..offset + 4] != b"8BIM" { bail!("Malformed Photoshop APP13 image-resource block"); }
+        let resource_id = u16::from_be_bytes([payload[offset + 4], payload[offset + 5]]);
+        offset += 6;
+        let name_len = payload[offset] as usize;
+        offset += 1 + name_len;
+        if offset > payload.len() { bail!("Truncated Photoshop resource name"); }
+        if (1 + name_len) & 1 != 0 { offset += 1; }
+        if offset + 4 > payload.len() { bail!("Truncated Photoshop resource size"); }
+        let data_len = u32::from_be_bytes(payload[offset..offset + 4].try_into()?) as usize;
+        offset += 4;
+        let end = offset.checked_add(data_len).context("Photoshop resource data overflow")?;
+        if end > payload.len() { bail!("Truncated Photoshop resource data"); }
+        if resource_id == IPTC_RESOURCE_ID { result.extend(parse_iptc_iim_keywords(&payload[offset..end])?); }
+        offset = end + (data_len & 1);
+        if offset > payload.len() { bail!("Truncated Photoshop resource padding"); }
+    }
+    Ok(Some(result))
+}
+
+/// TIFF tag 34377 stores Photoshop image-resource blocks without the JPEG
+/// "Photoshop 3.0\0" APP13 prefix. Reuse the same resource parser/writer by
+/// adding/removing that wrapper at the boundary.
+fn update_tiff_photoshop_resources(existing: Option<&[u8]>, iptc: &[u8]) -> Result<Vec<u8>> {
+    let mut wrapped = PHOTOSHOP_APP13_HEADER.to_vec();
+    if let Some(existing) = existing {
+        wrapped.extend_from_slice(existing);
+    }
+    let updated = replace_photoshop_iptc_resource(&wrapped, Some(iptc))?
+        .context("TIFF Photoshop image-resource block could not be updated")?;
+    Ok(updated[PHOTOSHOP_APP13_HEADER.len()..].to_vec())
+}
+
+fn tiff_photoshop_iptc_keywords(data: &[u8], endian: Endian) -> Result<Option<Vec<String>>> {
+    let Some(resources) = tiff_field_value(data, endian, TIFF_PHOTOSHOP_IRB_TAG)? else {
+        return Ok(None);
+    };
+    let mut wrapped = PHOTOSHOP_APP13_HEADER.to_vec();
+    wrapped.extend_from_slice(resources);
+    Ok(parse_photoshop_iptc_keywords(&wrapped)?)
 }
 
 #[derive(Clone, Copy)]
@@ -209,7 +433,7 @@ fn tiff_endian(data: &[u8]) -> Result<Endian> {
     }
 }
 
-fn append_tiff_ifd0_entries(data: &[u8], added: &[(u16, u16, Vec<u8>)]) -> Result<Vec<u8>> {
+fn append_tiff_ifd0_entries(data: &[u8], added: &[(u16, u16, u32, Vec<u8>)]) -> Result<Vec<u8>> {
     if data.len() < 8 { bail!("Invalid TIFF header"); }
     let endian = tiff_endian(data)?;
     let magic = endian.read_u16(data, 2)?;
@@ -225,7 +449,7 @@ fn append_tiff_ifd0_entries(data: &[u8], added: &[(u16, u16, Vec<u8>)]) -> Resul
     let entries_end = entries_start.checked_add(entry_count * 12).context("TIFF IFD size overflow")?;
     if entries_end + 4 > data.len() { bail!("Truncated TIFF IFD"); }
 
-    let replaced: Vec<u16> = added.iter().map(|(tag, _, _)| *tag).collect();
+    let replaced: Vec<u16> = added.iter().map(|(tag, _, _, _)| *tag).collect();
     let mut entries: Vec<Vec<u8>> = Vec::new();
     for index in 0..entry_count {
         let start = entries_start + index * 12;
@@ -236,7 +460,7 @@ fn append_tiff_ifd0_entries(data: &[u8], added: &[(u16, u16, Vec<u8>)]) -> Resul
     let next_ifd_offset = endian.read_u32(data, entries_end)?;
     let mut output = data.to_vec();
 
-    for (tag, field_type, value) in added {
+    for (tag, field_type, count, value) in added {
         if value.len() > u32::MAX as usize { bail!("TIFF metadata value is too large"); }
         let value_field = if value.len() <= 4 {
             let mut field = [0_u8; 4];
@@ -249,7 +473,7 @@ fn append_tiff_ifd0_entries(data: &[u8], added: &[(u16, u16, Vec<u8>)]) -> Resul
             output.extend_from_slice(value);
             endian.write_u32(offset as u32)
         };
-        entries.push(endian.write_ifd_entry(*tag, *field_type, value.len() as u32, value_field));
+        entries.push(endian.write_ifd_entry(*tag, *field_type, *count, value_field));
     }
 
     entries.sort_by_key(|entry| endian.read_u16(entry, 0).unwrap_or(u16::MAX));
@@ -293,12 +517,26 @@ fn write_tiff_xpkeywords(exif_tiff: &[u8], tags: &[String]) -> Result<Vec<u8>> {
     } else {
         exif_tiff.to_vec()
     };
-    append_tiff_ifd0_entries(&header, &[(0x9C9E, 1, xpkeywords_value(tags))])
+    let value = xpkeywords_value(tags);
+    // Microsoft's System.Keywords photo policy reads both legacy Unicode IFD
+    // fields (18247 and 40094). Write both instead of relying on only XPKeywords.
+    append_tiff_ifd0_entries(&header, &[
+        (WINDOWS_LEGACY_KEYWORDS_TAG, 1, value.len() as u32, value.clone()),
+        (WINDOWS_XPKEYWORDS_TAG, 1, value.len() as u32, value),
+    ])
 }
 
 fn jpeg_app1(payload: &[u8]) -> Result<Vec<u8>> {
     if payload.len() + 2 > u16::MAX as usize { bail!("The image metadata is too large for a JPEG APP1 segment"); }
     let mut segment = vec![0xFF, 0xE1];
+    segment.extend_from_slice(&((payload.len() + 2) as u16).to_be_bytes());
+    segment.extend_from_slice(payload);
+    Ok(segment)
+}
+
+fn jpeg_app13(payload: &[u8]) -> Result<Vec<u8>> {
+    if payload.len() + 2 > u16::MAX as usize { bail!("The IPTC metadata is too large for a JPEG APP13 segment"); }
+    let mut segment = vec![0xFF, 0xED];
     segment.extend_from_slice(&((payload.len() + 2) as u16).to_be_bytes());
     segment.extend_from_slice(payload);
     Ok(segment)
@@ -310,6 +548,8 @@ fn write_jpeg(data: &[u8], tags: &[String]) -> Result<Vec<u8>> {
     let mut offset = 2;
     let mut found_xmp = false;
     let mut found_exif = false;
+    let iptc = iptc_iim_keywords(tags)?;
+    let mut saw_photoshop_app13 = false;
 
     while offset < data.len() {
         if data[offset] != 0xFF { bail!("Invalid JPEG marker structure"); }
@@ -332,6 +572,10 @@ fn write_jpeg(data: &[u8], tags: &[String]) -> Result<Vec<u8>> {
                 let mut payload = b"Exif\0\0".to_vec();
                 payload.extend_from_slice(&write_tiff_xpkeywords(&[], tags)?);
                 output.extend_from_slice(&jpeg_app1(&payload)?);
+            }
+            if !saw_photoshop_app13 {
+                let payload = photoshop_iptc_resource(&iptc)?;
+                output.extend_from_slice(&jpeg_app13(&payload)?);
             }
             output.extend_from_slice(&data[marker_start..]);
             return Ok(output);
@@ -361,6 +605,14 @@ fn write_jpeg(data: &[u8], tags: &[String]) -> Result<Vec<u8>> {
             new_payload.extend_from_slice(&write_tiff_xpkeywords(&payload[6..], tags)?);
             output.extend_from_slice(&jpeg_app1(&new_payload)?);
             found_exif = true;
+        } else if marker == 0xED && payload.starts_with(PHOTOSHOP_APP13_HEADER) {
+            let replacement = if !saw_photoshop_app13 { Some(iptc.as_slice()) } else { None };
+            let updated_payload = replace_photoshop_iptc_resource(payload, replacement)?
+                .context("Photoshop APP13 marker was not recognized")?;
+            saw_photoshop_app13 = true;
+            if !updated_payload.is_empty() {
+                output.extend_from_slice(&jpeg_app13(&updated_payload)?);
+            }
         } else {
             output.extend_from_slice(&data[marker_start..segment_end]);
         }
@@ -382,21 +634,40 @@ fn png_chunk(kind: &[u8; 4], payload: &[u8]) -> Result<Vec<u8>> {
     Ok(output)
 }
 
+fn png_itxt_payload(keyword: &str, value: &str) -> Vec<u8> {
+    // PNG iTXt layout: keyword\0, compression flag, compression method,
+    // language tag\0, translated keyword\0, UTF-8 text.
+    let mut payload = Vec::with_capacity(keyword.len() + value.len() + 5);
+    payload.extend_from_slice(keyword.as_bytes());
+    payload.push(0); // keyword terminator
+    payload.push(0); // uncompressed
+    payload.push(0); // compression method
+    payload.push(0); // empty language tag
+    payload.push(0); // empty translated keyword
+    payload.extend_from_slice(value.as_bytes());
+    payload
+}
+
 fn write_png(data: &[u8], tags: &[String], separator: TagSeparator) -> Result<Vec<u8>> {
     const SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
     if !data.starts_with(SIGNATURE) { bail!("Invalid PNG file signature"); }
     let mut chunks: Vec<([u8; 4], Vec<u8>)> = Vec::new();
     let mut offset = SIGNATURE.len();
     let mut found_iend = false;
+    let mut found_idat = false;
     while offset + 12 <= data.len() {
         let length = u32::from_be_bytes(data[offset..offset + 4].try_into()?) as usize;
         let kind: [u8; 4] = data[offset + 4..offset + 8].try_into()?;
         let end = offset.checked_add(12 + length).context("PNG chunk size overflow")?;
         if end > data.len() { bail!("Truncated PNG chunk"); }
         let payload = &data[offset + 8..offset + 8 + length];
-        let is_previous_tags = (kind == *b"iTXt" && payload.starts_with(b"XML:com.adobe.xmp\0"))
-            || (kind == *b"tEXt" && payload.starts_with(b"Tags\0"));
+        let is_text_chunk = kind == *b"iTXt" || kind == *b"tEXt" || kind == *b"zTXt";
+        let is_previous_tags = is_text_chunk
+            && (payload.starts_with(b"XML:com.adobe.xmp\0")
+                || payload.starts_with(b"Tags\0")
+                || payload.starts_with(b"Keywords\0"));
         if !is_previous_tags { chunks.push((kind, payload.to_vec())); }
+        if kind == *b"IDAT" { found_idat = true; }
         if kind == *b"IEND" {
             if length != 0 { bail!("Invalid PNG IEND chunk"); }
             found_iend = true;
@@ -405,20 +676,30 @@ fn write_png(data: &[u8], tags: &[String], separator: TagSeparator) -> Result<Ve
         offset = end;
     }
     if !found_iend { bail!("PNG file is missing its IEND chunk"); }
+    if !found_idat { bail!("PNG file is missing its IDAT image-data chunk"); }
 
     let xmp = xmp_packet(tags, None);
     let mut xmp_payload = b"XML:com.adobe.xmp\0\0\0\0\0".to_vec();
     xmp_payload.extend_from_slice(&xmp);
-    let text_payload = format!("Tags\0{}", tags.join(separator.as_str()));
+    let separated_tags = tags.join(separator.as_str());
+    let tags_payload = png_itxt_payload("Tags", &separated_tags);
+    let keywords_payload = png_itxt_payload("Keywords", &separated_tags);
 
+    // Put all newly written metadata before IDAT. Although PNG permits text
+    // chunks after image data, a number of widely used readers ignore XMP or
+    // textual metadata placed after IDAT.
     let mut output = SIGNATURE.to_vec();
+    let mut wrote_metadata = false;
     for (kind, payload) in chunks {
-        if kind == *b"IEND" {
+        if kind == *b"IDAT" && !wrote_metadata {
             output.extend_from_slice(&png_chunk(b"iTXt", &xmp_payload)?);
-            output.extend_from_slice(&png_chunk(b"tEXt", text_payload.as_bytes())?);
+            output.extend_from_slice(&png_chunk(b"iTXt", &tags_payload)?);
+            output.extend_from_slice(&png_chunk(b"iTXt", &keywords_payload)?);
+            wrote_metadata = true;
         }
         output.extend_from_slice(&png_chunk(&kind, &payload)?);
     }
+    if !wrote_metadata { bail!("PNG metadata could not be inserted before IDAT"); }
     Ok(output)
 }
 
@@ -435,7 +716,24 @@ fn write_tiff(data: &[u8], tags: &[String]) -> Result<Vec<u8>> {
     if magic != 42 { bail!("Invalid TIFF magic value"); }
     let existing_xmp = read_tiff_xmp(data)?;
     let packet = xmp_packet(tags, existing_xmp.as_deref());
-    append_tiff_ifd0_entries(data, &[(700, 1, packet), (0x9C9E, 1, xpkeywords_value(tags))])
+    let xpkeywords = xpkeywords_value(tags);
+    let iptc_iim = iptc_iim_keywords(tags)?;
+    // TIFF tag 33723 contains the raw IPTC-IIM byte stream. Store it as an
+    // UNDEFINED byte array with its actual byte count. The previous LONG/count=1
+    // entry incorrectly treated the 4-byte IFD value slot as an offset while
+    // declaring only one LONG; WIC/other readers consequently could not parse
+    // the IPTC block reliably.
+    // Microsoft's TIFF photo policy also reads IPTC nested in Photoshop image
+    // resources, held by TIFF tag 34377. Preserve unrelated resource blocks.
+    let existing_irb = tiff_field_value(data, endian, TIFF_PHOTOSHOP_IRB_TAG)?;
+    let irb = update_tiff_photoshop_resources(existing_irb, &iptc_iim)?;
+    append_tiff_ifd0_entries(data, &[
+        (700, 1, packet.len() as u32, packet),
+        (WINDOWS_LEGACY_KEYWORDS_TAG, 1, xpkeywords.len() as u32, xpkeywords.clone()),
+        (WINDOWS_XPKEYWORDS_TAG, 1, xpkeywords.len() as u32, xpkeywords),
+        (TIFF_IPTC_TAG, 7, iptc_iim.len() as u32, iptc_iim),
+        (TIFF_PHOTOSHOP_IRB_TAG, 7, irb.len() as u32, irb),
+    ])
 }
 
 fn webp_chunk(kind: &[u8; 4], payload: &[u8]) -> Result<Vec<u8>> {
@@ -520,8 +818,12 @@ static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 fn temporary_sibling(path: &Path) -> PathBuf {
     let n = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let mut name = path.file_name().unwrap_or_default().to_os_string();
-    name.push(format!(".wd-tagger-{}-{}.tmp", std::process::id(), n));
+    let mut name = path.file_stem().unwrap_or_default().to_os_string();
+    name.push(format!(".wd-tagger-{}-{}", std::process::id(), n));
+    if let Some(extension) = path.extension() {
+        name.push(".");
+        name.push(extension);
+    }
     path.with_file_name(name)
 }
 
@@ -532,28 +834,391 @@ fn atomic_replace(temp: &Path, destination: &Path) -> io::Result<()> {
 
 #[cfg(windows)]
 fn atomic_replace(temp: &Path, destination: &Path) -> io::Result<()> {
-    use std::os::windows::ffi::OsStrExt;
+    use std::{
+        os::windows::ffi::OsStrExt,
+        thread,
+        time::Duration,
+    };
     use windows_sys::Win32::Storage::FileSystem::ReplaceFileW;
+
     let replacement: Vec<u16> = temp.as_os_str().encode_wide().chain(Some(0)).collect();
     let original: Vec<u16> = destination.as_os_str().encode_wide().chain(Some(0)).collect();
-    // ReplaceFileW preserves important existing-file properties such as the DACL,
-    // creation time, encryption/compression state, and named streams.
-    // SAFETY: both paths are NUL-terminated UTF-16 buffers that remain alive for the call.
-    let result = unsafe {
-        ReplaceFileW(
-            original.as_ptr(),
-            replacement.as_ptr(),
-            std::ptr::null(),
-            0,
-            std::ptr::null(),
-            std::ptr::null(),
-        )
-    };
-    if result == 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
+
+    // ReplaceFileW needs DELETE sharing on the original file. Explorer's preview/
+    // details handlers, Photos, editors, antivirus scanners and cloud-sync clients
+    // can briefly hold a handle that denies delete sharing. Retry transient sharing
+    // violations instead of immediately failing the entire batch. All of our own
+    // file reads and the temporary writer are closed before this function is called.
+    const RETRY_DELAYS: [Duration; 8] = [
+        Duration::from_millis(100),
+        Duration::from_millis(200),
+        Duration::from_millis(350),
+        Duration::from_millis(500),
+        Duration::from_millis(750),
+        Duration::from_millis(1_000),
+        Duration::from_millis(1_500),
+        Duration::from_millis(2_000),
+    ];
+
+    for attempt in 0..=RETRY_DELAYS.len() {
+        // ReplaceFileW preserves important existing-file properties such as the
+        // DACL, creation time, encryption/compression state, and named streams.
+        // SAFETY: both paths are NUL-terminated UTF-16 buffers that remain alive.
+        let result = unsafe {
+            ReplaceFileW(
+                original.as_ptr(),
+                replacement.as_ptr(),
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                std::ptr::null(),
+            )
+        };
+        if result != 0 {
+            return Ok(());
+        }
+
+        let error = io::Error::last_os_error();
+        let code = error.raw_os_error();
+        let is_transient_lock = matches!(code, Some(32) | Some(33)); // sharing / lock violation
+        if !is_transient_lock {
+            return Err(error);
+        }
+
+        if attempt == RETRY_DELAYS.len() {
+            return Err(io::Error::new(
+                error.kind(),
+                format!(
+                    "{error}; Windows kept the image locked after {} retries. Close this image's Properties dialog, File Explorer Preview pane, Photos/image editors, and any sync/backup tools, then retry. The original file was left unchanged",
+                    RETRY_DELAYS.len()
+                ),
+            ));
+        }
+        thread::sleep(RETRY_DELAYS[attempt]);
+    }
+
+    unreachable!("the replacement retry loop always returns")
+}
+
+fn parse_xmp_subject_tags(packet: &[u8]) -> Result<Vec<String>> {
+    fn find_element<'a>(element: &'a Element, name: &str, namespace: &str) -> Option<&'a Element> {
+        if element.name == name && element.namespace.as_deref() == Some(namespace) {
+            return Some(element);
+        }
+        element.children.iter().find_map(|node| match node {
+            XMLNode::Element(child) => find_element(child, name, namespace),
+            _ => None,
+        })
+    }
+
+    let packet = packet.strip_prefix(XMP_HEADER).unwrap_or(packet);
+    let start = packet.iter().position(|byte| *byte == b'<')
+        .context("XMP packet does not contain an XML element")?;
+    let end = packet.iter().rposition(|byte| *byte == b'>')
+        .context("XMP packet does not contain an XML closing delimiter")?;
+    if end < start {
+        bail!("XMP packet contains invalid XML boundaries");
+    }
+    let root = Element::parse(&packet[start..=end]).context("Could not parse embedded XMP metadata")?;
+    let subject = find_element(&root, "subject", DC_NS)
+        .context("Embedded XMP does not contain dc:subject")?;
+    let bag = find_element(subject, "Bag", RDF_NS)
+        .context("Embedded XMP dc:subject does not contain an RDF Bag")?;
+    let tags = bag.children.iter().filter_map(|node| match node {
+        XMLNode::Element(item) if item.name == "li" && item.namespace.as_deref() == Some(RDF_NS) => {
+            item.get_text().map(|value| value.to_string())
+        }
+        _ => None,
+    }).collect();
+    Ok(tags)
+}
+
+fn parse_separated_tags(value: &str, separator: TagSeparator) -> Vec<String> {
+    value.split(separator.as_str())
+        .map(str::trim)
+        .filter(|tag| !tag.is_empty())
+        .map(ToOwned::to_owned)
+        .collect()
+}
+
+fn parse_xpkeywords(value: &[u8]) -> Result<Vec<String>> {
+    if value.len() % 2 != 0 {
+        bail!("EXIF XPKeywords contains an odd number of UTF-16 bytes");
+    }
+    let units = value.chunks_exact(2)
+        .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+        .collect::<Vec<_>>();
+    let decoded = String::from_utf16_lossy(&units);
+    Ok(decoded.trim_matches('\0')
+        .split(';')
+        .map(str::trim)
+        .filter(|tag| !tag.is_empty())
+        .map(ToOwned::to_owned)
+        .collect())
+}
+
+fn verify_jpeg_metadata(data: &[u8], expected: &[String]) -> Result<()> {
+    if !data.starts_with(&[0xFF, 0xD8]) {
+        bail!("Invalid JPEG file while verifying metadata");
+    }
+    let mut offset = 2;
+    let mut xmp_tags = None;
+    let mut xpkeywords = None;
+    let mut legacy_keywords = None;
+    let mut iptc_tags = Vec::new();
+    let mut found_iptc_resource = false;
+    while offset < data.len() {
+        if data[offset] != 0xFF { bail!("Invalid JPEG marker while verifying metadata"); }
+        while offset < data.len() && data[offset] == 0xFF { offset += 1; }
+        if offset >= data.len() { bail!("Truncated JPEG marker while verifying metadata"); }
+        let marker = data[offset];
+        offset += 1;
+        if marker == 0xDA { break; }
+        if marker == 0xD8 || marker == 0xD9 || (0xD0..=0xD7).contains(&marker) || marker == 0x01 {
+            continue;
+        }
+        if offset + 2 > data.len() { bail!("Truncated JPEG segment while verifying metadata"); }
+        let segment_length = u16::from_be_bytes([data[offset], data[offset + 1]]) as usize;
+        if segment_length < 2 { bail!("Invalid JPEG segment length while verifying metadata"); }
+        let segment_end = offset.checked_add(segment_length).context("JPEG segment overflow while verifying metadata")?;
+        if segment_end > data.len() { bail!("Truncated JPEG segment while verifying metadata"); }
+        let payload = &data[offset + 2..segment_end];
+        if marker == 0xE1 && payload.starts_with(XMP_HEADER) && xmp_tags.is_none() {
+            xmp_tags = Some(parse_xmp_subject_tags(&payload[XMP_HEADER.len()..])?);
+        } else if marker == 0xE1 && payload.starts_with(b"Exif\0\0") && (xpkeywords.is_none() || legacy_keywords.is_none()) {
+            let exif = &payload[6..];
+            let endian = tiff_endian(exif)?;
+            if xpkeywords.is_none() {
+                if let Some(value) = tiff_field_value(exif, endian, WINDOWS_XPKEYWORDS_TAG)? {
+                    xpkeywords = Some(parse_xpkeywords(value)?);
+                }
+            }
+            if legacy_keywords.is_none() {
+                if let Some(value) = tiff_field_value(exif, endian, WINDOWS_LEGACY_KEYWORDS_TAG)? {
+                    legacy_keywords = Some(parse_xpkeywords(value)?);
+                }
+            }
+        } else if marker == 0xED && payload.starts_with(PHOTOSHOP_APP13_HEADER) {
+            if let Some(values) = parse_photoshop_iptc_keywords(payload)? {
+                found_iptc_resource = true;
+                iptc_tags.extend(values);
+            }
+        }
+        offset = segment_end;
+    }
+    let actual_xmp = xmp_tags.context("JPEG is missing XMP dc:subject metadata")?;
+    if actual_xmp != expected {
+        bail!("JPEG XMP keyword verification failed (expected {} tags, found {})", expected.len(), actual_xmp.len());
+    }
+    let actual_exif = xpkeywords.context("JPEG is missing EXIF XPKeywords metadata")?;
+    if actual_exif != expected {
+        bail!("JPEG EXIF XPKeywords verification failed (expected {} tags, found {})", expected.len(), actual_exif.len());
+    }
+    let actual_legacy = legacy_keywords.context("JPEG is missing Windows legacy keyword field 18247")?;
+    if actual_legacy != expected {
+        bail!("JPEG Windows legacy keyword verification failed (expected {} tags, found {})", expected.len(), actual_legacy.len());
+    }
+    if !found_iptc_resource {
+        bail!("JPEG is missing its Photoshop APP13 IPTC Keywords resource");
+    }
+    if iptc_tags != expected {
+        bail!("JPEG IPTC keyword verification failed (expected {} tags, found {})", expected.len(), iptc_tags.len());
+    }
+    Ok(())
+}
+
+fn verify_png_metadata(data: &[u8], expected: &[String], separator: TagSeparator) -> Result<()> {
+    const SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
+    if !data.starts_with(SIGNATURE) { bail!("Invalid PNG signature while verifying metadata"); }
+    let mut offset = SIGNATURE.len();
+    let mut xmp_tags = None;
+    let mut text_tags = None;
+    let mut keyword_tags = None;
+    let mut first_idat_offset = None;
+    let mut xmp_offset = None;
+    let mut tags_offset = None;
+    let mut keywords_offset = None;
+    while offset + 12 <= data.len() {
+        let length = u32::from_be_bytes(data[offset..offset + 4].try_into()?) as usize;
+        let kind: [u8; 4] = data[offset + 4..offset + 8].try_into()?;
+        let end = offset.checked_add(12 + length).context("PNG chunk overflow while verifying metadata")?;
+        if end > data.len() { bail!("Truncated PNG chunk while verifying metadata"); }
+        let payload = &data[offset + 8..offset + 8 + length];
+        if kind == *b"IDAT" && first_idat_offset.is_none() {
+            first_idat_offset = Some(offset);
+        }
+        if kind == *b"iTXt" {
+            if let Some(xml) = payload.strip_prefix(b"XML:com.adobe.xmp\0\0\0\0\0") {
+                if xmp_tags.is_none() {
+                    xmp_tags = Some(parse_xmp_subject_tags(xml)?);
+                    xmp_offset = Some(offset);
+                }
+            } else if let Some(value) = payload.strip_prefix(b"Tags\0\0\0\0\0") {
+                text_tags = Some(parse_separated_tags(
+                    std::str::from_utf8(value).context("PNG Tags iTXt value is not UTF-8")?,
+                    separator,
+                ));
+                tags_offset = Some(offset);
+            } else if let Some(value) = payload.strip_prefix(b"Keywords\0\0\0\0\0") {
+                keyword_tags = Some(parse_separated_tags(
+                    std::str::from_utf8(value).context("PNG Keywords iTXt value is not UTF-8")?,
+                    separator,
+                ));
+                keywords_offset = Some(offset);
+            }
+        } else if kind == *b"tEXt" {
+            // Accept previously written legacy tEXt fields during read-back.
+            if let Some(value) = payload.strip_prefix(b"Tags\0") {
+                text_tags = Some(parse_separated_tags(std::str::from_utf8(value).context("PNG Tags text is not UTF-8")?, separator));
+                tags_offset = Some(offset);
+            } else if let Some(value) = payload.strip_prefix(b"Keywords\0") {
+                keyword_tags = Some(parse_separated_tags(std::str::from_utf8(value).context("PNG Keywords text is not UTF-8")?, separator));
+                keywords_offset = Some(offset);
+            }
+        }
+        offset = end;
+        if kind == *b"IEND" { break; }
+    }
+    let first_idat = first_idat_offset.context("PNG is missing its IDAT image-data chunk")?;
+    for (name, position) in [
+        ("XMP", xmp_offset.context("PNG is missing XMP iTXt metadata")?),
+        ("Tags", tags_offset.context("PNG is missing its Tags text field")?),
+        ("Keywords", keywords_offset.context("PNG is missing its Keywords text field")?),
+    ] {
+        if position >= first_idat {
+            bail!("PNG {name} metadata is after IDAT; some metadata readers may ignore it");
+        }
+    }
+    let actual_xmp = xmp_tags.context("PNG is missing XMP iTXt metadata")?;
+    if actual_xmp != expected {
+        bail!("PNG XMP keyword verification failed (expected {} tags, found {})", expected.len(), actual_xmp.len());
+    }
+    for (label, actual) in [
+        ("Tags", text_tags.context("PNG is missing its Tags text field")?),
+        ("Keywords", keyword_tags.context("PNG is missing its Keywords text field")?),
+    ] {
+        if actual != expected {
+            bail!("PNG {label} text verification failed (expected {} tags, found {})", expected.len(), actual.len());
+        }
+    }
+    Ok(())
+}
+
+fn tiff_iptc_keywords(data: &[u8]) -> Result<Option<Vec<String>>> {
+    let endian = tiff_endian(data)?;
+    if data.len() < 8 { return Ok(None); }
+    let first_ifd = endian.read_u32(data, 4)? as usize;
+    let count = endian.read_u16(data, first_ifd)? as usize;
+    let start = first_ifd + 2;
+    let end = start.checked_add(count * 12).context("TIFF IFD size overflow")?;
+    if end + 4 > data.len() { bail!("Truncated TIFF IFD while reading IPTC keywords"); }
+    for index in 0..count {
+        let entry = start + index * 12;
+        if endian.read_u16(data, entry)? != TIFF_IPTC_TAG { continue; }
+        let field_type = endian.read_u16(data, entry + 2)?;
+        let value_count = endian.read_u32(data, entry + 4)? as usize;
+        let value_field = &data[entry + 8..entry + 12];
+        let iptc_bytes: &[u8] = match field_type {
+            // Standard TIFF/EP and common LibTIFF representations store the
+            // IPTC-IIM stream as BYTE or UNDEFINED data with a byte count.
+            1 | 7 => {
+                if value_count == 0 { bail!("TIFF IPTC tag is empty"); }
+                if value_count <= 4 {
+                    &value_field[..value_count]
+                } else {
+                    let value_offset = endian.read_u32(data, entry + 8)? as usize;
+                    let value_end = value_offset.checked_add(value_count)
+                        .context("TIFF IPTC data size overflow")?;
+                    data.get(value_offset..value_end)
+                        .context("TIFF IPTC data extends beyond the file")?
+                }
+            }
+            // Compatibility with files produced by earlier WD Tagger builds,
+            // which incorrectly emitted LONG/count=1 with a file offset.
+            4 if value_count == 1 => {
+                let value_offset = endian.read_u32(data, entry + 8)? as usize;
+                data.get(value_offset..).context("Legacy TIFF IPTC offset is outside the file")?
+            }
+            _ => bail!("TIFF IPTC tag has unsupported type/count ({field_type}/{value_count})"),
+        };
+        let consumed = iptc_iim_consumed_length(iptc_bytes)?;
+        return Ok(Some(parse_iptc_iim_keywords(&iptc_bytes[..consumed])?));
+    }
+    Ok(None)
+}
+
+fn verify_tiff_metadata(data: &[u8], expected: &[String]) -> Result<()> {
+    let endian = tiff_endian(data)?;
+    let xmp = tiff_field_value(data, endian, 700)?
+        .context("TIFF is missing its XMP metadata tag")?;
+    let xmp_tags = parse_xmp_subject_tags(xmp)?;
+    if xmp_tags != expected {
+        bail!("TIFF XMP keyword verification failed (expected {} tags, found {})", expected.len(), xmp_tags.len());
+    }
+    let keywords = tiff_field_value(data, endian, WINDOWS_XPKEYWORDS_TAG)?
+        .context("TIFF is missing its EXIF XPKeywords tag (40094)")?;
+    let xp_tags = parse_xpkeywords(keywords)?;
+    if xp_tags != expected {
+        bail!("TIFF EXIF XPKeywords verification failed (expected {} tags, found {})", expected.len(), xp_tags.len());
+    }
+    let legacy_keywords = tiff_field_value(data, endian, WINDOWS_LEGACY_KEYWORDS_TAG)?
+        .context("TIFF is missing Windows legacy keyword field 18247")?;
+    let legacy_tags = parse_xpkeywords(legacy_keywords)?;
+    if legacy_tags != expected {
+        bail!("TIFF Windows legacy keyword verification failed (expected {} tags, found {})", expected.len(), legacy_tags.len());
+    }
+    let iptc_tags = tiff_iptc_keywords(data)?
+        .context("TIFF is missing its IPTC Keywords tag (33723)")?;
+    if iptc_tags != expected {
+        bail!("TIFF IPTC keyword verification failed (expected {} tags, found {})", expected.len(), iptc_tags.len());
+    }
+    let irb_tags = tiff_photoshop_iptc_keywords(data, endian)?
+        .context("TIFF is missing Photoshop IPTC keyword resources (tag 34377)")?;
+    if irb_tags != expected {
+        bail!("TIFF Photoshop IRB keyword verification failed (expected {} tags, found {})", expected.len(), irb_tags.len());
+    }
+    Ok(())
+}
+
+fn verify_webp_metadata(data: &[u8], expected: &[String]) -> Result<()> {
+    if data.len() < 12 || &data[..4] != b"RIFF" || &data[8..12] != b"WEBP" {
+        bail!("Invalid WebP RIFF header while verifying metadata");
+    }
+    let declared_size = u32::from_le_bytes(data[4..8].try_into()?) as usize;
+    if declared_size + 8 != data.len() { bail!("Invalid WebP RIFF size while verifying metadata"); }
+    let mut offset = 12;
+    while offset + 8 <= data.len() {
+        let kind = &data[offset..offset + 4];
+        let size = u32::from_le_bytes(data[offset + 4..offset + 8].try_into()?) as usize;
+        let end = offset.checked_add(8 + size + (size & 1)).context("WebP chunk overflow while verifying metadata")?;
+        if end > data.len() { bail!("Truncated WebP chunk while verifying metadata"); }
+        if kind == b"XMP " {
+            let actual = parse_xmp_subject_tags(&data[offset + 8..offset + 8 + size])?;
+            if actual != expected {
+                bail!("WebP XMP keyword verification failed (expected {} tags, found {})", expected.len(), actual.len());
+            }
+            return Ok(());
+        }
+        offset = end;
+    }
+    bail!("WebP is missing its XMP metadata chunk")
+}
+
+fn verify_embedded_metadata(data: &[u8], extension: &str, expected: &[String], separator: TagSeparator) -> Result<()> {
+    match extension {
+        "jpg" | "jpeg" | "jpe" => verify_jpeg_metadata(data, expected),
+        "png" => verify_png_metadata(data, expected, separator),
+        "tif" | "tiff" => verify_tiff_metadata(data, expected),
+        "webp" => verify_webp_metadata(data, expected),
+        _ => bail!("No metadata verification is available for .{extension}"),
+    }
 }
 
 pub fn write_image_tags(path: &Path, tags: &[String], separator: TagSeparator) -> Result<()> {
-    write_image_tags_inner(path, tags, None, separator)
+    // ZIP exports retain portable embedded metadata. A Windows property-handler
+    // warning is surfaced in the direct-overwrite UI, where Explorer visibility
+    // is the user's explicit goal.
+    write_image_tags_inner(path, tags, None, separator).map(|_| ())
 }
 
 pub fn write_image_tags_if_unchanged(
@@ -561,7 +1226,7 @@ pub fn write_image_tags_if_unchanged(
     tags: &[String],
     expected: &FileSignature,
     separator: TagSeparator,
-) -> Result<()> {
+) -> Result<Option<String>> {
     write_image_tags_inner(path, tags, Some(expected), separator)
 }
 
@@ -570,7 +1235,7 @@ fn write_image_tags_inner(
     tags: &[String],
     expected: Option<&FileSignature>,
     separator: TagSeparator,
-) -> Result<()> {
+) -> Result<Option<String>> {
     if !path.is_file() { bail!("Image file does not exist: {}", path.display()); }
     let extension = path.extension().and_then(|ext| ext.to_str()).unwrap_or("").to_ascii_lowercase();
     let clean = clean_tags(tags);
@@ -581,6 +1246,26 @@ fn write_image_tags_inner(
             bail!("File contents changed before metadata was written; left untouched");
         }
     }
+
+    // On Windows, prefer the registered property handler for JPEG/TIFF before
+    // attempting to replace the file. This is the same System.Keywords path used
+    // by Explorer's Details pane and avoids requiring DELETE sharing merely to
+    // update tags. Older files with malformed IPTC may be rejected by WIC; in
+    // that case continue with the lossless repair rewrite below, then retry the
+    // property handler on the repaired file.
+    #[cfg(windows)]
+    let initial_windows_handler_error = if expected.is_some() && matches!(extension.as_str(), "jpg" | "jpeg" | "jpe" | "tif" | "tiff") {
+        match crate::windows_metadata::write_system_keywords(path, &clean) {
+            Ok(()) => return Ok(None),
+            Err(error) => Some(format!("Initial Windows System.Keywords write failed: {error:#}")),
+        }
+    } else {
+        None
+    };
+
+    // Build the portable/lossless fallback only when the direct Windows property
+    // handler is unavailable or rejects an older image. Updated-copy ZIP exports
+    // always use this writer and never need a Shell property store.
     let updated = match extension.as_str() {
         "jpg" | "jpeg" | "jpe" => write_jpeg(&original, &clean)?,
         "png" => write_png(&original, &clean, separator)?,
@@ -588,9 +1273,16 @@ fn write_image_tags_inner(
         "webp" => write_webp(&original, &clean)?,
         _ => return Err(UnsupportedImageMetadataError(if extension.is_empty() { "Unknown format".into() } else { format!(".{extension}") }).into()),
     };
+    // Validate the generated container and its metadata before touching the
+    // user's original file. This catches malformed metadata at the source.
+    verify_embedded_metadata(&updated, &extension, &clean, separator)
+        .context("Generated image metadata failed its pre-write verification")?;
 
     let temp = temporary_sibling(path);
-    let result = (|| -> Result<()> {
+    // The operation returns an optional Windows Shell warning after the embedded
+    // metadata has been committed and verified. Keep that value in the closure
+    // result so the overwrite worker can display it to the user.
+    let result = (|| -> Result<Option<String>> {
         let mut file = OpenOptions::new().write(true).create_new(true).open(&temp)?;
         file.write_all(&updated)?;
         file.sync_all()?;
@@ -598,11 +1290,53 @@ fn write_image_tags_inner(
         // Close our own writer before asking Windows to replace the original;
         // otherwise this process causes ERROR_SHARING_VIOLATION (os error 32).
         drop(file);
+
+        // The portable metadata schemas are written into the staged image and
+        // verified below. This fallback is used only when the initial Windows
+        // property-handler write could not handle the original file, or when
+        // exporting an updated copy rather than overwriting an original.
+        // Copy permissions only after the staged image is complete; a read-only
+        // source must not prevent creation and validation of the replacement.
         if let Ok(metadata) = fs::metadata(path) {
             fs::set_permissions(&temp, metadata.permissions())?;
         }
+
+        // Validate the staged bytes again before replacing the user's original.
+        let staged = fs::read(&temp)?;
+        verify_embedded_metadata(&staged, &extension, &clean, separator)
+            .context("Staged image metadata failed verification before replacing the original")?;
+
         atomic_replace(&temp, path).with_context(|| format!("Could not replace {}", path.display()))?;
-        Ok(())
+        // Re-open the final file and read the metadata back. A successful OS
+        // replace alone is not proof that the expected tags are present.
+        let persisted = fs::read(path).with_context(|| format!("Could not verify written metadata in {}", path.display()))?;
+        verify_embedded_metadata(&persisted, &extension, &clean, separator)
+            .with_context(|| format!("Metadata was written to {} but read-back verification failed", path.display()))?;
+
+        // If the direct Windows property-handler write failed before repair,
+        // retry it now that the malformed IPTC/EXIF structures have been replaced
+        // with validated data. This is the source of truth for Explorer's Tags
+        // property; embedded XMP/IPTC verification alone is not sufficient.
+        #[cfg(windows)]
+        let shell_warning = if expected.is_some() && matches!(extension.as_str(), "jpg" | "jpeg" | "jpe" | "tif" | "tiff") {
+            let initial_error = initial_windows_handler_error
+                .as_deref()
+                .unwrap_or("The initial Windows property-handler write was not attempted.");
+            match crate::windows_metadata::write_system_keywords(path, &clean) {
+                Ok(()) => None,
+                Err(error) => Some(format!(
+                    "Embedded metadata was saved, but Windows Explorer's System.Keywords property could not be verified after repairing/replacing the image: {error:#}. Initial attempt: {initial_error}"
+                )),
+            }
+        } else {
+            Some(format!(
+                "Embedded metadata was saved. Windows' built-in photo System.Keywords policy supports JPEG and TIFF, not .{extension}; these tags remain embedded in the image but are not expected to appear in Explorer's Details > Tags field without an additional Windows property handler."
+            ))
+        };
+        #[cfg(not(windows))]
+        let shell_warning: Option<String> = None;
+
+        Ok(shell_warning)
     })();
     if temp.exists() { let _ = fs::remove_file(&temp); }
     result
@@ -611,6 +1345,14 @@ fn write_image_tags_inner(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn temporary_sibling_preserves_the_original_extension_for_windows_handlers() {
+        let original = Path::new("a.sample.jpeg");
+        let temporary = temporary_sibling(original);
+        assert_eq!(temporary.extension().and_then(|value| value.to_str()), Some("jpeg"));
+        assert!(temporary.file_name().unwrap().to_string_lossy().contains(".wd-tagger-"));
+    }
 
     #[test]
     fn xmp_packet_contains_standard_and_windows_keyword_lists() {
@@ -632,6 +1374,156 @@ mod tests {
         }).collect();
         assert_eq!(items, tags);
         assert!(find(&root, "LastKeywordXMP", MICROSOFT_PHOTO_NS).is_some());
+        assert!(find(&root, "LastKeywordIPTC", MICROSOFT_PHOTO_NS).is_some());
+        assert!(find(&root, "LastKeywordIPTC_TIFF_IRB", MICROSOFT_PHOTO_NS).is_some());
+    }
+
+    #[test]
+    fn writes_and_reads_back_tags_for_all_supported_image_formats() {
+        let directory = tempfile::tempdir().unwrap();
+        let pixels = image::RgbImage::from_pixel(16, 12, image::Rgb([30, 80, 120]));
+        let sample = image::DynamicImage::ImageRgb8(pixels);
+        let tags = vec!["blue hair".to_owned(), "1girl".to_owned(), "smile".to_owned()];
+        let formats = [
+            ("sample.jpg", image::ImageFormat::Jpeg),
+            ("sample.png", image::ImageFormat::Png),
+            ("sample.tiff", image::ImageFormat::Tiff),
+            ("sample.webp", image::ImageFormat::WebP),
+        ];
+
+        for (filename, format) in formats {
+            let path = directory.path().join(filename);
+            sample.save_with_format(&path, format).unwrap();
+            let pixels_before = image::open(&path).unwrap().to_rgb8();
+
+            write_image_tags(&path, &tags, TagSeparator::Semicolon).unwrap();
+
+            let persisted = fs::read(&path).unwrap();
+            verify_embedded_metadata(
+                &persisted,
+                path.extension().unwrap().to_str().unwrap(),
+                &tags,
+                TagSeparator::Semicolon,
+            ).unwrap();
+            let pixels_after = image::open(&path).unwrap().to_rgb8();
+            assert_eq!(pixels_before, pixels_after, "pixel data changed for {filename}");
+        }
+    }
+
+    #[test]
+    fn png_writes_utf8_xmp_and_keyword_chunks_before_idat() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("sample.png");
+        image::RgbImage::from_pixel(3, 3, image::Rgb([0, 0, 0])).save(&path).unwrap();
+        let tags = vec!["blue hair".to_owned(), "猫".to_owned()];
+
+        write_image_tags(&path, &tags, TagSeparator::CommaSpace).unwrap();
+        let bytes = fs::read(&path).unwrap();
+        let mut offset = 8;
+        let mut first_idat = None;
+        let mut xmp_offset = None;
+        let mut tags_offset = None;
+        let mut keywords_offset = None;
+        while offset + 12 <= bytes.len() {
+            let length = u32::from_be_bytes(bytes[offset..offset + 4].try_into().unwrap()) as usize;
+            let kind = &bytes[offset + 4..offset + 8];
+            let payload = &bytes[offset + 8..offset + 8 + length];
+            if kind == b"iTXt" {
+                if payload.starts_with(b"XML:com.adobe.xmp\0") { xmp_offset = Some(offset); }
+                if payload.starts_with(b"Tags\0\0\0\0\0") {
+                    tags_offset = Some(offset);
+                    assert!(payload.ends_with("blue hair, 猫".as_bytes()));
+                }
+                if payload.starts_with(b"Keywords\0\0\0\0\0") {
+                    keywords_offset = Some(offset);
+                    assert!(payload.ends_with("blue hair, 猫".as_bytes()));
+                }
+            }
+            if kind == b"IDAT" && first_idat.is_none() { first_idat = Some(offset); }
+            offset += 12 + length;
+            if kind == b"IEND" { break; }
+        }
+        let first_idat = first_idat.expect("PNG has IDAT");
+        assert!(xmp_offset.expect("XMP iTXt") < first_idat);
+        assert!(tags_offset.expect("Tags iTXt") < first_idat);
+        assert!(keywords_offset.expect("Keywords iTXt") < first_idat);
+        verify_png_metadata(&bytes, &tags, TagSeparator::CommaSpace).unwrap();
+    }
+
+    #[test]
+    fn iptc_iim_keywords_round_trip_utf8_with_mandatory_record_version() {
+        let tags = vec!["1girl".to_owned(), "blue hair".to_owned(), "猫".to_owned()];
+        let encoded = iptc_iim_keywords(&tags).unwrap();
+
+        // DataSet 1:90 (UTF-8 declaration), followed by mandatory DataSet 2:00
+        // (Record Version 4), followed by the keyword DataSet 2:25 records.
+        assert_eq!(&encoded[..8], &[0x1c, 1, 90, 0, 3, 0x1b, b'%', b'G']);
+        assert_eq!(&encoded[8..15], &[0x1c, 2, 0, 0, 2, 0, 4]);
+        assert_eq!(iptc_iim_consumed_length(&encoded).unwrap(), encoded.len());
+        assert_eq!(parse_iptc_iim_keywords(&encoded).unwrap(), tags);
+    }
+
+    #[test]
+    fn tiff_iptc_tag_uses_a_byte_counted_undefined_value() {
+        let tags = vec!["1girl".to_owned(), "blue hair".to_owned()];
+        let image = image::RgbImage::from_pixel(8, 8, image::Rgb([20, 40, 60]));
+        let mut bytes = Vec::new();
+        image::DynamicImage::ImageRgb8(image)
+            .write_to(&mut std::io::Cursor::new(&mut bytes), image::ImageFormat::Tiff)
+            .unwrap();
+        let updated = write_tiff(&bytes, &tags).unwrap();
+        let endian = tiff_endian(&updated).unwrap();
+        let first_ifd = endian.read_u32(&updated, 4).unwrap() as usize;
+        let count = endian.read_u16(&updated, first_ifd).unwrap() as usize;
+        let start = first_ifd + 2;
+        let entry = (0..count)
+            .map(|index| start + index * 12)
+            .find(|entry| endian.read_u16(&updated, *entry).unwrap() == TIFF_IPTC_TAG)
+            .expect("TIFF IPTC tag present");
+        assert_eq!(endian.read_u16(&updated, entry + 2).unwrap(), 7);
+        assert_eq!(endian.read_u32(&updated, entry + 4).unwrap() as usize, iptc_iim_keywords(&tags).unwrap().len());
+        assert_eq!(tiff_iptc_keywords(&updated).unwrap().unwrap(), tags);
+    }
+
+    #[test]
+    fn photoshop_app13_replaces_keywords_and_preserves_other_resources() {
+        let old = iptc_iim_keywords(&["old tag".to_owned()]).unwrap();
+        let old_payload = photoshop_iptc_resource(&old).unwrap();
+        let mut payload = PHOTOSHOP_APP13_HEADER.to_vec();
+        payload.extend_from_slice(b"8BIM");
+        payload.extend_from_slice(&0x040F_u16.to_be_bytes());
+        payload.extend_from_slice(&[0, 0]);
+        payload.extend_from_slice(&1_u32.to_be_bytes());
+        payload.extend_from_slice(&[0x42, 0]);
+        payload.extend_from_slice(&old_payload[PHOTOSHOP_APP13_HEADER.len()..]);
+
+        let expected = vec!["blue hair".to_owned(), "猫".to_owned()];
+        let replacement = iptc_iim_keywords(&expected).unwrap();
+        let updated = replace_photoshop_iptc_resource(&payload, Some(&replacement)).unwrap().unwrap();
+        assert_eq!(parse_photoshop_iptc_keywords(&updated).unwrap().unwrap(), expected);
+        assert!(updated.windows(2).any(|window| window[0] == 0x04 && window[1] == 0x0F));
+    }
+
+    #[test]
+    fn windows_keyword_policy_ifd_fields_are_written_for_jpeg_and_tiff() {
+        let tags = vec!["1girl".to_owned(), "blue hair".to_owned(), "猫".to_owned()];
+        let jpeg_dir = tempfile::tempdir().unwrap();
+        let jpeg_path = jpeg_dir.path().join("keywords.jpg");
+        image::RgbImage::from_pixel(8, 8, image::Rgb([20, 40, 60]))
+            .save_with_format(&jpeg_path, image::ImageFormat::Jpeg)
+            .unwrap();
+        let jpeg = fs::read(&jpeg_path).unwrap();
+        let updated_jpeg = write_jpeg(&jpeg, &tags).unwrap();
+        verify_jpeg_metadata(&updated_jpeg, &tags).unwrap();
+
+        let tiff_dir = tempfile::tempdir().unwrap();
+        let tiff_path = tiff_dir.path().join("keywords.tiff");
+        image::RgbImage::from_pixel(8, 8, image::Rgb([20, 40, 60]))
+            .save_with_format(&tiff_path, image::ImageFormat::Tiff)
+            .unwrap();
+        let tiff = fs::read(&tiff_path).unwrap();
+        let updated_tiff = write_tiff(&tiff, &tags).unwrap();
+        verify_tiff_metadata(&updated_tiff, &tags).unwrap();
     }
 
     #[test]
@@ -640,20 +1532,68 @@ mod tests {
         assert_eq!(String::from_utf16(&value.chunks_exact(2).take(value.len() / 2 - 1).map(|p| u16::from_le_bytes([p[0], p[1]])).collect::<Vec<_>>()).unwrap(), "blue hair;1girl");
     }
 
-    // ReplaceFileW opens its replacement file without sharing permissions.
-    // Keep this integration test Windows-only so it catches regressions where
-    // write_image_tags tries to replace the original before closing its temp writer.
+    // Verify that the native Windows keyword property is committed and read
+    // back for a valid JPEG without changing its decoded image pixels.
     #[cfg(windows)]
     #[test]
-    fn overwriting_jpeg_closes_temporary_file_before_replacement() {
+    fn overwriting_jpeg_writes_windows_system_keywords_without_changing_pixels() {
         let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("minimal.jpg");
-        // Minimal JPEG marker sequence that reaches the SOS insertion path.
-        std::fs::write(&path, [0xFF, 0xD8, 0xFF, 0xDA, 0x00, 0x02]).unwrap();
+        let path = directory.path().join("windows-tags.jpg");
+        let source_pixels = image::RgbImage::from_pixel(8, 8, image::Rgb([30, 80, 120]));
+        source_pixels.save_with_format(&path, image::ImageFormat::Jpeg).unwrap();
+        let pixels_before = image::open(&path).unwrap().to_rgb8();
 
-        write_image_tags(&path, &["1girl".to_owned()], TagSeparator::Semicolon).unwrap();
+        let tags = vec!["1girl".to_owned(), "blue hair".to_owned()];
+        let original_signature = crate::original_files::file_signature(&path).unwrap();
+        let shell_warning = write_image_tags_if_unchanged(
+            &path,
+            &tags,
+            &original_signature,
+            TagSeparator::Semicolon,
+        )
+        .unwrap();
+        if let Some(warning) = shell_warning {
+            panic!("Windows Explorer System.Keywords did not round-trip the tags: {warning}");
+        }
 
-        let updated = std::fs::read(path).unwrap();
-        assert!(updated.windows(XMP_HEADER.len()).any(|window| window == XMP_HEADER));
+        // The native Windows property handler is the source of truth for
+        // Explorer-visible keywords and already performed an independent
+        // System.Keywords read-back. Ensure image pixels remain unchanged.
+        let pixels_after = image::open(&path).unwrap().to_rgb8();
+        assert_eq!(pixels_before, pixels_after);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn replace_retries_a_transient_windows_sharing_violation() {
+        use std::{
+            os::windows::fs::OpenOptionsExt,
+            thread,
+            time::Duration,
+        };
+        use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
+
+        let directory = tempfile::tempdir().unwrap();
+        let destination = directory.path().join("locked-source.jpg");
+        let replacement = directory.path().join("replacement.jpg");
+        std::fs::write(&destination, b"original bytes").unwrap();
+        std::fs::write(&replacement, b"replacement bytes").unwrap();
+
+        // Simulate Explorer/the preview handler holding a reader that allows
+        // reads and writes but not DELETE sharing. ReplaceFileW must retry until
+        // that handle is released rather than immediately returning os error 32.
+        let lock = OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .open(&destination)
+            .unwrap();
+        let release = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(450));
+            drop(lock);
+        });
+
+        atomic_replace(&replacement, &destination).unwrap();
+        release.join().unwrap();
+        assert_eq!(std::fs::read(destination).unwrap(), b"replacement bytes");
     }
 }

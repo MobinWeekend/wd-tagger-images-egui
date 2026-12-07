@@ -8,6 +8,10 @@ mod original_files;
 mod tags;
 mod worker;
 
+#[cfg(windows)]
+mod windows_metadata;
+
+
 fn main() -> eframe::Result {
     let native_options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()

@@ -46,7 +46,7 @@ pub enum WorkerEvent {
     DownloadProgress { message: String, fraction: f32 },
     ImageProgress { index: usize, total: usize, path: PathBuf },
     SignaturesDone(Vec<(PathBuf, Option<crate::original_files::FileSignature>)>),
-    OverwriteDone { results: Vec<(PathBuf, std::result::Result<crate::original_files::FileSignature, String>)>, preflight_error: Option<String> },
+    OverwriteDone { results: Vec<(PathBuf, std::result::Result<(crate::original_files::FileSignature, Option<String>), String>)>, preflight_error: Option<String> },
     ExportDone(std::result::Result<PathBuf, String>),
     ImagesDone { results: Vec<(PathBuf, ImageTagResult)>, errors: Vec<String> },
     TextsDone { results: Vec<(PathBuf, String)>, errors: Vec<String> },
@@ -117,7 +117,11 @@ fn worker_loop(commands: Receiver<WorkerCommand>, events: Sender<WorkerEvent>) {
                         Err(anyhow::anyhow!("File changed after batch verification; left untouched"))
                     } else {
                         crate::metadata::write_image_tags_if_unchanged(&path, &tags, &expected, separator)
-                            .and_then(|_| crate::original_files::file_signature(&path).map_err(anyhow::Error::from))
+                            .and_then(|warning| {
+                                crate::original_files::file_signature(&path)
+                                    .map(|signature| (signature, warning))
+                                    .map_err(anyhow::Error::from)
+                            })
                     }.map_err(|error| format!("{error:#}"));
                     results.push((path, result));
                 }

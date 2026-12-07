@@ -1,7 +1,3 @@
-# This is a fork of https://github.com/avan06/wd-tagger-images
-But using rust and directml (for windows)
-With several changes to be useful for Jpeg viewer: github.com/MobinWeekend/Jpeg-Viewer 
-
 # WaifuDiffusion Tagger — Rust / egui
 
 A native desktop port of the uploaded batch WaifuDiffusion tagger. The interface is built with **egui/eframe 0.38.0** and image inference runs with ONNX Runtime on a background worker thread.
@@ -11,20 +7,22 @@ A native desktop port of the uploaded batch WaifuDiffusion tagger. The interface
 - Batch image import using file pickers, recursive folder scanning, and drag-and-drop.
 - Reorder, select, deselect, remove, and clear images in the queue.
 - WaifuDiffusion ONNX models from SmilingWolf and DeepGHS, with the EVA02 Large v3 model selected by default.
+- Reads `selected_tags.csv` columns by header name, including the standard `tag_id,name,category,count` layout.
 - Download progress and model caching in the current user's cache directory.
 - Configurable general and character thresholds, independent MCut options, and optional character-tag merging.
 - Prepend, append, and remove rules; generated tags can be edited per image or batch-edited across selected images.
+- Configurable tag text separator: semicolon (`;`) by default, or comma followed by a space (`, `).
 - General/character confidence scores, rating prediction, tag categories, and batch tag statistics.
 - Preview textures are limited to 256×256 pixels; full-resolution originals remain unchanged for inference and metadata operations.
-- Windows uses the ONNX Runtime DirectML execution provider on compatible DirectX 12 hardware, with automatic CPU fallback. Other operating systems use CPU execution.
-- Batch TXT processing with comma-separated input compatibility and semicolon-delimited output.
+- Windows uses the ONNX Runtime DirectML execution provider on compatible DirectX 12 hardware, with automatic CPU fallback and an active-provider indicator in the status bar. Other operating systems use CPU execution.
+- Batch TXT processing with comma-separated input compatibility and configurable output separators (`;` by default, or `, `).
 - Export generated image tags as a TXT ZIP.
 - Create a ZIP containing image copies with updated metadata.
 - Explicitly overwrite metadata in the exact original files imported into the application.
 
 ## Build and run
 
-Rust **1.95.0 or later** is required by egui 0.38.0. The first Cargo build downloads the prebuilt ONNX Runtime binaries. The first image-tagging run separately downloads the selected Hugging Face model's `model.onnx` and `selected_tags.csv`; these are cached under the operating system's user cache directory in `wd-tagger-rust/models/`. Model files can be large. Later runs reuse the cached files.
+Rust **1.95.0 or later** is required by egui 0.38.0. The first Cargo build downloads the prebuilt ONNX Runtime binaries. The first image-tagging run separately downloads the selected Hugging Face model's `model.onnx` and `selected_tags.csv`; these are cached under the operating system's user cache directory in `wd-tagger-rust/models/`. Model files can be large. Later runs reuse the cached files. The Model and tagging settings include a model-location button that uses the exact cache path shared by model downloads and inference. On Windows, it resolves the absolute directory, removes the extended-length path prefix for Explorer compatibility, and runs `%WINDIR%\explorer.exe /select,<model.onnx>` when the model exists. If it has not been downloaded yet, it opens the model's cache directory instead (creating that directory first).
 
 ```bash
 cargo check
@@ -32,7 +30,7 @@ cargo test
 cargo run --release
 ```
 
-On Windows, the build enables ONNX Runtime's DirectML execution provider. DirectML requires a compatible DirectX 12 device and driver. The session runs sequentially with memory-pattern optimization disabled, as required by DirectML. Operators not assigned to DirectML can execute on the ONNX Runtime CPU provider. If DirectML cannot register or load the model, the application retries the session using CPU execution. If a DirectML inference call fails after initialization, the app switches the session to CPU and retries that image. The active inference backend is shown in the status bar. On Linux, macOS, and other non-Windows targets, CPU execution is used directly.
+On Windows, the build enables ONNX Runtime's DirectML execution provider. DirectML requires a compatible DirectX 12 device and driver. The session runs sequentially with memory-pattern optimization disabled, as required by DirectML. Operators not assigned to DirectML can execute on the ONNX Runtime CPU provider. If DirectML cannot register or load the model, the application retries the session using CPU execution. If a DirectML inference call fails after initialization, the app switches the session to CPU and retries that image. The active inference backend is shown as a colored status-bar indicator. The tag separator setting affects tag editor text, tag-list display, TXT output, and the PNG Tags/Keywords iTXt fields. XMP metadata continues to store each keyword as an individual value; Windows XPKeywords retains its conventional semicolon delimiter. On Linux, macOS, and other non-Windows targets, CPU execution is used directly.
 
 The Windows ONNX Runtime build includes the DirectML provider helper library. Keep `DirectML.dll` from Cargo's `target/<profile>/` output beside the application executable when packaging a Windows release; do not assume that copying only the executable is sufficient.
 
@@ -42,16 +40,23 @@ Unlike the Gradio app, this is a native application. It imports the actual file 
 
 Before enabling an overwrite operation, the background worker captures each imported image's file size, modification timestamp, and SHA-256 hash. Before an overwrite batch begins, it verifies all targets against those fingerprints. It rechecks each file immediately before replacing it. Files that changed or disappeared are refused rather than silently overwritten.
 
-Metadata is updated without decoding and re-encoding the image pixels. On Windows, the replacement uses `ReplaceFileW`, which preserves important existing-file properties including the DACL, creation time, encryption/compression state, and named streams. On Unix-like systems, the writer uses an atomic same-directory rename; filesystem ACLs and extended attributes are not explicitly copied by this initial port.
+Metadata is updated without decoding and re-encoding the image pixels. For direct Windows JPEG/TIFF overwrites, the app first uses the registered Windows property handler to write and read back `System.Keywords` on the original file, avoiding file replacement when that handler can update the image. If an older/malformed IPTC block must be repaired, the app stages and validates a sibling file, then uses `ReplaceFileW`, preserving important existing-file properties such as the DACL, creation time, encryption/compression state, and named streams. Windows sharing/lock violations are retried with progressive backoff for approximately 6.4 seconds. If another process continues to deny delete sharing, the error identifies common lock sources (Properties dialog, Explorer Preview pane, Photos/image editors, sync/backup tools) and confirms that the original was left unchanged. The preview is decoded fully into a GPU texture and does not retain a source file handle. Updated-copy ZIP exports use the portable embedded writer and do not call the Shell property handler. On Unix-like systems, the writer uses an atomic same-directory rename; filesystem ACLs and extended attributes are not explicitly copied by this initial port.
 
-- **JPEG:** XMP `dc:subject`, Microsoft `LastKeywordXMP`, and EXIF `XPKeywords`.
-- **PNG:** XMP metadata and a semicolon-delimited `Tags` text field.
-- **Classic TIFF:** XMP metadata and EXIF `XPKeywords`.
+- **JPEG:** XMP `dc:subject`, Microsoft `LastKeywordXMP` / `LastKeywordIPTC`, Photoshop APP13 IPTC-IIM keyword records (including the mandatory IPTC Record Version DataSet 2:00), and both Windows photo-policy Unicode IFD keyword fields (18247 and 40094). These are the embedded paths Windows documents for its `System.Keywords` / Explorer Details > Tags property.
+- **PNG:** XMP metadata plus UTF-8 `Tags` and `Keywords` iTXt fields using the selected tag separator. These chunks are placed before image data (`IDAT`) for compatibility with metadata readers that ignore text/XMP chunks placed after image data. XMP keyword arrays remain individual structured values.
+- **Classic TIFF:** XMP `dc:subject`, IPTC tag 33723 stored as a byte-counted UNDEFINED payload, IPTC inside Photoshop image resources in tag 34377 (preserving other resources), Microsoft `LastKeywordXMP` / `LastKeywordIPTC` / `LastKeywordIPTC_TIFF_IRB`, and both Windows photo-policy Unicode IFD keyword fields (18247 and 40094).
 - **WebP:** XMP metadata.
 
-BigTIFF and other image formats are not supported for metadata writing. The app can only guarantee an atomic replacement per file; a multi-file overwrite is not a single all-or-nothing transaction. Check the result/error list after an overwrite operation and keep backups of important files.
+BigTIFF and other image formats are not supported for metadata writing. The app can only guarantee an atomic replacement per file; a multi-file overwrite is not a single all-or-nothing transaction. Check the result/error list after an overwrite operation and keep backups of important files. Each successful overwrite is read back from disk and the app reports the filename and tag count it verified.
 
-The updated-copies ZIP action leaves source files unchanged. It fingerprints the source files and verifies the copied bytes before embedding metadata in the staged copies.
+After either an overwrite or updated-copy operation, embedded metadata is validated before replacement and read back from the final file. On Windows, original-file overwrites additionally report whether `System.Keywords` was successfully committed and read back through the Shell property store. A Shell warning means embedded metadata was saved but Explorer visibility was not verified. The updated-copies ZIP action leaves source files unchanged. It fingerprints the source files and verifies the copied bytes before embedding metadata in the staged copies.
+
+**Windows Explorer visibility:** For direct JPEG/TIFF overwrites, the app prefers the registered Shell property handler on the original file: it opens `SHGetPropertyStoreFromParsingName(..., GPS_READWRITE)`, writes `PKEY_Keywords` as `VT_VECTOR | VT_LPWSTR` (one string per tag), calls `IPropertyStore::Commit`, then reopens the default property store with `GPS_DEFAULT` and reads `PKEY_Keywords` back. This follows Microsoft's JPEG property-system pattern and avoids `ReplaceFileW` when Windows can update the original through its handler. If an existing image contains malformed legacy IPTC that prevents WIC from opening it, the app repairs the embedded metadata in a verified staged copy and then retries the Windows handler. The path is normalized from Rust's extended `\?\` canonical form to a regular drive/UNC path before calling Shell APIs. Flushed `SHCNE_UPDATEITEM` notifications are sent before property writes and after commit, before independent read-back. The app does not invoke the Shell property handler for updated-copy ZIP exports; those use the portable embedded metadata writer.
+
+
+### Model location in File Explorer
+
+The model-location button and the model downloader use the same `model_directory()` path. On Windows, the app resolves that directory to an absolute path and launches `%WINDIR%\explorer.exe` with `/select,<absolute model.onnx path>` when the model exists. If it has not been downloaded yet, Explorer opens the exact repository cache directory instead. The settings page displays the resolved cache path and whether `model.onnx` and `selected_tags.csv` are present.
 
 ## Differences from the uploaded Gradio version
 
