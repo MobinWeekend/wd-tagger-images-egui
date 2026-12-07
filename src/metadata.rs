@@ -834,6 +834,24 @@ fn atomic_replace(temp: &Path, destination: &Path) -> io::Result<()> {
 
 #[cfg(windows)]
 fn atomic_replace(temp: &Path, destination: &Path) -> io::Result<()> {
+    atomic_replace_windows(temp, destination, None)
+}
+
+#[cfg(windows)]
+fn atomic_replace_with_backup(
+    temp: &Path,
+    destination: &Path,
+    backup: &Path,
+) -> io::Result<()> {
+    atomic_replace_windows(temp, destination, Some(backup))
+}
+
+#[cfg(windows)]
+fn atomic_replace_windows(
+    temp: &Path,
+    destination: &Path,
+    backup: Option<&Path>,
+) -> io::Result<()> {
     use std::{
         os::windows::ffi::OsStrExt,
         thread,
@@ -843,6 +861,10 @@ fn atomic_replace(temp: &Path, destination: &Path) -> io::Result<()> {
 
     let replacement: Vec<u16> = temp.as_os_str().encode_wide().chain(Some(0)).collect();
     let original: Vec<u16> = destination.as_os_str().encode_wide().chain(Some(0)).collect();
+    let backup_wide = backup.map(|path| path.as_os_str().encode_wide().chain(Some(0)).collect::<Vec<_>>());
+    let backup_pointer = backup_wide
+        .as_ref()
+        .map_or(std::ptr::null(), |wide| wide.as_ptr());
 
     // ReplaceFileW needs DELETE sharing on the original file. Explorer's preview/
     // details handlers, Photos, editors, antivirus scanners and cloud-sync clients
@@ -868,7 +890,7 @@ fn atomic_replace(temp: &Path, destination: &Path) -> io::Result<()> {
             ReplaceFileW(
                 original.as_ptr(),
                 replacement.as_ptr(),
-                std::ptr::null(),
+                backup_pointer,
                 0,
                 std::ptr::null(),
                 std::ptr::null(),
@@ -898,6 +920,485 @@ fn atomic_replace(temp: &Path, destination: &Path) -> io::Result<()> {
     }
 
     unreachable!("the replacement retry loop always returns")
+}
+
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WindowsJpegRepairStage {
+    /// First attempt: preserve every original metadata segment and write to a copy.
+    PreserveAll,
+    /// Second attempt: remove Photoshop/IPTC APP13 blocks only.
+    RemoveApp13,
+    /// Third attempt: remove all EXIF/XMP APP1 and Photoshop/IPTC APP13 blocks.
+    RemoveApp1AndApp13,
+    /// Fourth attempt: retain only structurally valid JFIF, ICC and Adobe APP markers.
+    KeepOnlyKnownAppMarkers,
+    /// Final attempt: remove every APP marker and JPEG comment before WIC writes fresh metadata.
+    DropAllApplicationMarkers,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct JpegSegmentRange {
+    marker: u8,
+    raw_start: usize,
+    raw_end: usize,
+    payload_start: usize,
+    payload_end: usize,
+}
+
+fn parse_jpeg_header_segments(data: &[u8]) -> Result<(Vec<JpegSegmentRange>, usize)> {
+    if !data.starts_with(&[0xFF, 0xD8]) {
+        bail!("Invalid JPEG file: missing SOI marker");
+    }
+
+    let mut segments = Vec::new();
+    let mut offset = 2usize;
+
+    while offset < data.len() {
+        let marker_start = offset;
+        if data[offset] != 0xFF {
+            bail!("Invalid JPEG marker structure before the image scan");
+        }
+        while offset < data.len() && data[offset] == 0xFF {
+            offset += 1;
+        }
+        if offset >= data.len() {
+            bail!("Truncated JPEG marker before the image scan");
+        }
+
+        let marker = data[offset];
+        offset += 1;
+
+        if marker == 0xDA {
+            if offset + 2 > data.len() {
+                bail!("Truncated JPEG SOS segment");
+            }
+            let segment_length = u16::from_be_bytes([data[offset], data[offset + 1]]) as usize;
+            if segment_length < 2 || offset + segment_length > data.len() {
+                bail!("Invalid JPEG SOS segment length");
+            }
+            return Ok((segments, marker_start));
+        }
+
+        if marker == 0xD8
+            || marker == 0xD9
+            || (0xD0..=0xD7).contains(&marker)
+            || marker == 0x01
+        {
+            segments.push(JpegSegmentRange {
+                marker,
+                raw_start: marker_start,
+                raw_end: offset,
+                payload_start: offset,
+                payload_end: offset,
+            });
+            continue;
+        }
+
+        if offset + 2 > data.len() {
+            bail!("Truncated JPEG segment length");
+        }
+        let segment_length = u16::from_be_bytes([data[offset], data[offset + 1]]) as usize;
+        if segment_length < 2 {
+            bail!("Invalid JPEG segment length");
+        }
+        let segment_end = offset
+            .checked_add(segment_length)
+            .context("JPEG segment length overflow")?;
+        if segment_end > data.len() {
+            bail!("Truncated JPEG segment payload");
+        }
+        segments.push(JpegSegmentRange {
+            marker,
+            raw_start: marker_start,
+            raw_end: segment_end,
+            payload_start: offset + 2,
+            payload_end: segment_end,
+        });
+        offset = segment_end;
+    }
+
+    bail!("JPEG file has no Start Of Scan marker")
+}
+
+fn jpeg_has_complete_icc_profile(data: &[u8], segments: &[JpegSegmentRange]) -> bool {
+    const ICC_SIGNATURE: &[u8] = b"ICC_PROFILE\0";
+    let mut chunks = Vec::new();
+
+    for segment in segments.iter().filter(|segment| segment.marker == 0xE2) {
+        let payload = &data[segment.payload_start..segment.payload_end];
+        if payload.starts_with(ICC_SIGNATURE) {
+            if payload.len() < 14 {
+                return false;
+            }
+            chunks.push((payload[12], payload[13]));
+        }
+    }
+
+    if chunks.is_empty() {
+        return false;
+    }
+    let declared_count = chunks[0].1;
+    if declared_count == 0 || chunks.len() != declared_count as usize {
+        return false;
+    }
+
+    let mut seen = vec![false; declared_count as usize];
+    for (sequence, count) in chunks {
+        if count != declared_count || sequence == 0 || sequence > declared_count {
+            return false;
+        }
+        let slot = &mut seen[sequence as usize - 1];
+        if *slot {
+            return false;
+        }
+        *slot = true;
+    }
+    seen.into_iter().all(|present| present)
+}
+
+fn jpeg_payload_is_valid_jfif(payload: &[u8]) -> bool {
+    if !payload.starts_with(b"JFIF\0") || payload.len() < 14 {
+        return false;
+    }
+    let thumbnail_bytes = (payload[12] as usize)
+        .checked_mul(payload[13] as usize)
+        .and_then(|pixels| pixels.checked_mul(3));
+    thumbnail_bytes
+        .and_then(|size| size.checked_add(14))
+        .is_some_and(|expected| expected == payload.len())
+}
+
+fn sanitize_jpeg_for_windows_wic(
+    data: &[u8],
+    stage: WindowsJpegRepairStage,
+) -> Result<Vec<u8>> {
+    let (header_segments, _) = parse_jpeg_header_segments(data)?;
+    let icc_is_complete = jpeg_has_complete_icc_profile(data, &header_segments);
+    let mut output = data[..2].to_vec();
+    let mut offset = 2usize;
+    let mut inside_entropy_scan = false;
+    let mut marker_was_found_inside_scan = false;
+
+    while offset < data.len() {
+        if inside_entropy_scan {
+            // Entropy-coded bytes may contain FF00 byte stuffing and restart
+            // markers. Those are image data, not metadata segments. Any other
+            // unstuffed marker ends this scan and is parsed below; this also
+            // catches APP/COM blocks placed between progressive JPEG scans.
+            let scan_start = offset;
+            let mut cursor = offset;
+            let mut next_marker_start = None;
+
+            while cursor < data.len() {
+                if data[cursor] != 0xFF {
+                    cursor += 1;
+                    continue;
+                }
+
+                let marker_start = cursor;
+                cursor += 1;
+                while cursor < data.len() && data[cursor] == 0xFF {
+                    cursor += 1;
+                }
+                if cursor >= data.len() {
+                    break;
+                }
+
+                let marker = data[cursor];
+                cursor += 1;
+                if marker == 0x00 || (0xD0..=0xD7).contains(&marker) {
+                    continue;
+                }
+
+                next_marker_start = Some(marker_start);
+                break;
+            }
+
+            if let Some(marker_start) = next_marker_start {
+                output.extend_from_slice(&data[scan_start..marker_start]);
+                offset = marker_start;
+                inside_entropy_scan = false;
+                marker_was_found_inside_scan = true;
+                continue;
+            }
+
+            // A truncated scan cannot be safely repaired by editing markers.
+            // Preserve its remaining bytes; WIC will reject it and the original
+            // remains untouched rather than silently truncating image data.
+            output.extend_from_slice(&data[scan_start..]);
+            offset = data.len();
+            break;
+        }
+
+        let marker_start = offset;
+        if data[offset] != 0xFF {
+            bail!("Invalid JPEG marker structure while sanitizing metadata");
+        }
+        offset += 1;
+        while offset < data.len() && data[offset] == 0xFF {
+            offset += 1;
+        }
+        if offset >= data.len() {
+            bail!("Truncated JPEG marker while sanitizing metadata");
+        }
+
+        let marker = data[offset];
+        offset += 1;
+        if marker == 0xD9 {
+            // Do not copy arbitrary trailing bytes after EOI. Some JPEG files
+            // have appended metadata/junk outside the image codestream; WIC's
+            // property handler may otherwise keep trying to parse it.
+            output.extend_from_slice(&data[marker_start..offset]);
+            break;
+        }
+
+        if marker == 0xD8
+            || (0xD0..=0xD7).contains(&marker)
+            || marker == 0x01
+        {
+            output.extend_from_slice(&data[marker_start..offset]);
+            marker_was_found_inside_scan = false;
+            continue;
+        }
+
+        if offset + 2 > data.len() {
+            bail!("Truncated JPEG segment length while sanitizing metadata");
+        }
+        let segment_length = u16::from_be_bytes([data[offset], data[offset + 1]]) as usize;
+        if segment_length < 2 {
+            bail!("Invalid JPEG segment length while sanitizing metadata");
+        }
+        let segment_end = offset
+            .checked_add(segment_length)
+            .context("JPEG segment length overflow while sanitizing metadata")?;
+        if segment_end > data.len() {
+            bail!("Truncated JPEG segment while sanitizing metadata");
+        }
+        let payload = &data[offset + 2..segment_end];
+
+        let keep = match stage {
+            WindowsJpegRepairStage::PreserveAll => true,
+            WindowsJpegRepairStage::RemoveApp13 => marker != 0xED,
+            WindowsJpegRepairStage::RemoveApp1AndApp13 => {
+                marker != 0xE1 && marker != 0xED
+            }
+            WindowsJpegRepairStage::KeepOnlyKnownAppMarkers => {
+                if (0xE0..=0xEF).contains(&marker) {
+                    match marker {
+                        // Preserve the standard JFIF header only when its optional
+                        // RGB thumbnail length is internally consistent.
+                        0xE0 => jpeg_payload_is_valid_jfif(payload),
+                        // Retain a complete ICC profile as a group; discard other
+                        // APP2 payloads such as malformed or unknown application data.
+                        0xE2 => icc_is_complete && payload.starts_with(b"ICC_PROFILE\0"),
+                        // The standard Adobe APP14 transform marker is 12 bytes.
+                        0xEE => payload.len() == 12 && payload.starts_with(b"Adobe"),
+                        _ => false,
+                    }
+                } else {
+                    marker != 0xFE
+                }
+            }
+            WindowsJpegRepairStage::DropAllApplicationMarkers => {
+                !(0xE0..=0xEF).contains(&marker) && marker != 0xFE
+            }
+        };
+
+        if keep {
+            output.extend_from_slice(&data[marker_start..segment_end]);
+        }
+        offset = segment_end;
+
+        // SOS begins a new entropy-coded scan. DNL (if present in a scan) is
+        // the one length-bearing marker that resumes the current entropy scan.
+        if marker == 0xDA || (marker == 0xDC && marker_was_found_inside_scan) {
+            inside_entropy_scan = true;
+        }
+        marker_was_found_inside_scan = false;
+    }
+
+    if !output.starts_with(&[0xFF, 0xD8]) {
+        bail!("JPEG sanitizer produced an invalid SOI header");
+    }
+
+    // Preserve the original compressed scan bytes; no image decode or
+    // recompression occurs in this repair path.
+    Ok(output)
+}
+
+#[cfg(windows)]
+fn available_metadata_backup_path(path: &Path) -> Result<PathBuf> {
+    let original_name = path.file_name().unwrap_or_default().to_string_lossy();
+
+    for index in 0u32..10_000 {
+        // Keep the backup's final extension non-image so recursive image scans
+        // do not accidentally import it as another photo. ReplaceFileW moves the
+        // original file here atomically as part of the final replacement.
+        let filename = if index == 0 {
+            format!("{original_name}.wd-tagger-original-backup")
+        } else {
+            format!("{original_name}.wd-tagger-original-backup-{index}")
+        };
+        let backup_path = path.with_file_name(filename);
+        if !backup_path.exists() {
+            return Ok(backup_path);
+        }
+    }
+
+    bail!("Could not allocate a unique original-image backup filename")
+}
+
+#[cfg(windows)]
+fn write_windows_jpeg_keywords_with_repair(
+    path: &Path,
+    original: &[u8],
+    tags: &[String],
+    expected: &FileSignature,
+) -> Result<Option<String>> {
+    // Never let a failing WIC Commit touch the user's original. Every attempt,
+    // including the no-cleanup attempt, is performed on a same-directory JPEG
+    // copy. The original is replaced only after Windows has written and read
+    // back the requested System.Keywords on that staged copy.
+    let stages = [
+        (WindowsJpegRepairStage::PreserveAll, None),
+        (
+            WindowsJpegRepairStage::RemoveApp13,
+            Some("Photoshop/IPTC APP13 metadata"),
+        ),
+        (
+            WindowsJpegRepairStage::RemoveApp1AndApp13,
+            Some("EXIF/XMP APP1 and Photoshop/IPTC APP13 metadata"),
+        ),
+        (
+            WindowsJpegRepairStage::KeepOnlyKnownAppMarkers,
+            Some("unrecognized application metadata markers"),
+        ),
+        (
+            WindowsJpegRepairStage::DropAllApplicationMarkers,
+            Some("all JPEG APP0–APP15 and comment markers"),
+        ),
+    ];
+    let mut stage_errors = Vec::new();
+
+    for (stage, removed_description) in stages {
+        let staged_bytes = match stage {
+            WindowsJpegRepairStage::PreserveAll => original.to_vec(),
+            _ => sanitize_jpeg_for_windows_wic(original, stage)
+                .with_context(|| format!("Could not prepare JPEG repair stage {stage:?}"))?,
+        };
+        if stage != WindowsJpegRepairStage::PreserveAll && staged_bytes == original {
+            stage_errors.push(format!("{stage:?}: no removable metadata markers were present"));
+            continue;
+        }
+
+        let temp = temporary_sibling(path);
+        let mut backup_path_for_error: Option<PathBuf> = None;
+        let staged_write = (|| -> Result<Option<PathBuf>> {
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&temp)
+                .with_context(|| format!("Could not create temporary JPEG {}", temp.display()))?;
+            file.write_all(&staged_bytes)
+                .with_context(|| format!("Could not write temporary JPEG {}", temp.display()))?;
+            file.sync_all()
+                .with_context(|| format!("Could not flush temporary JPEG {}", temp.display()))?;
+            drop(file);
+
+            // Ask Windows' own photo property handler to create its own valid
+            // metadata structures and read them back on the temporary JPEG.
+            crate::windows_metadata::write_system_keywords(&temp, tags)
+                .with_context(|| format!("Windows could not write/verify System.Keywords on temporary JPEG {}", temp.display()))?;
+
+            // Protect against an external change between import and commit.
+            let current = fs::read(path)
+                .with_context(|| format!("Could not recheck original image {}", path.display()))?;
+            let current_hash = format!("{:x}", Sha256::digest(&current));
+            if current.len() as u64 != expected.size || current_hash != expected.sha256 {
+                bail!("Original image changed during metadata repair; it was left untouched");
+            }
+
+            // Keep the previous file available until the final-path Shell
+            // read-back succeeds. ReplaceFileW moves the original to this backup
+            // atomically; this protects even the preserve-all attempt if the
+            // destination path behaves differently from the temporary path.
+            let backup_path = available_metadata_backup_path(path)?;
+            backup_path_for_error = Some(backup_path.clone());
+
+            if let Ok(source_metadata) = fs::metadata(path) {
+                fs::set_permissions(&temp, source_metadata.permissions())
+                    .with_context(|| format!("Could not preserve file permissions for {}", path.display()))?;
+            }
+
+            atomic_replace_with_backup(&temp, path, &backup_path)
+                .with_context(|| format!("Could not replace {} after Windows metadata write", path.display()))?;
+
+            if let Err(error) = crate::windows_metadata::verify_system_keywords(path, tags) {
+                bail!(
+                    "The staged JPEG was written and verified, but final Windows System.Keywords read-back failed: {error:#}. The original image was preserved at: {}",
+                    backup_path.display()
+                );
+            }
+
+            if removed_description.is_none() {
+                // No legacy metadata had to be removed; discard the temporary
+                // recovery copy only after the final path is independently
+                // verified by the Windows property handler.
+                let _ = fs::remove_file(&backup_path);
+                Ok(None)
+            } else {
+                Ok(Some(backup_path))
+            }
+        })();
+
+        match staged_write {
+            Ok(None) => return Ok(None),
+            Ok(Some(backup_path)) => {
+                let description = removed_description.unwrap_or("legacy metadata");
+                return Ok(Some(format!(
+                    "Windows Explorer tags were written and verified. To repair an invalid Windows image-metadata header, the app removed {description}. A byte-for-byte backup of the original image was saved to: {} (remove the `.wd-tagger-original-backup` suffix to restore it)",
+                    backup_path.display()
+                )));
+            }
+            Err(error) => {
+                let mut details = format!("{error:#}");
+                if let Some(backup_path) = backup_path_for_error.as_ref().filter(|value| value.exists()) {
+                    details.push_str(&format!(
+                        "; Windows created an original-image recovery file at {}",
+                        backup_path.display()
+                    ));
+                }
+                stage_errors.push(format!("{stage:?}: {details}"));
+                if temp.exists() {
+                    let _ = fs::remove_file(&temp);
+                }
+                if details.contains(
+                    "The staged JPEG was written and verified, but final Windows System.Keywords read-back failed",
+                ) {
+                    return Err(error).context(
+                        "Windows installed the staged JPEG but final Explorer metadata verification failed. The original image was preserved at the backup path printed in the error; restore that file if you want to roll back",
+                    );
+                }
+                if let Some(backup_path) = backup_path_for_error.as_ref().filter(|value| value.exists()) {
+                    return Err(error).context(format!(
+                        "Windows created an original-image recovery file at {} while replacing the image. Check the destination and retain this backup before retrying",
+                        backup_path.display()
+                    ));
+                }
+                if !details.to_ascii_lowercase().contains("0x88982f63") {
+                    return Err(error).context(
+                        "Windows JPEG metadata repair stopped without replacing the original",
+                    );
+                }
+            }
+        }
+    }
+
+    bail!(
+        "Windows WIC rejected the JPEG's metadata header even after progressively removing malformed metadata blocks. The original image was left unchanged. Repair attempts: {}",
+        stage_errors.join(" | ")
+    )
 }
 
 fn parse_xmp_subject_tags(packet: &[u8]) -> Result<Vec<String>> {
@@ -1247,14 +1748,26 @@ fn write_image_tags_inner(
         }
     }
 
-    // On Windows, prefer the registered property handler for JPEG/TIFF before
+    // Windows JPEGs use the native photo property handler as the final writer.
+    // If WIC rejects an existing metadata header, progressively sanitize only
+    // the JPEG application metadata, let Windows create its own valid metadata
+    // structures on a temporary sibling file, verify them, then replace the
+    // original. This avoids preserving a malformed APP1/APP13 block forever.
+    #[cfg(windows)]
+    if let Some(signature) = expected {
+        if matches!(extension.as_str(), "jpg" | "jpeg" | "jpe") {
+            return write_windows_jpeg_keywords_with_repair(path, &original, &clean, signature);
+        }
+    }
+
+    // On Windows, prefer the registered property handler for TIFF before
     // attempting to replace the file. This is the same System.Keywords path used
     // by Explorer's Details pane and avoids requiring DELETE sharing merely to
     // update tags. Older files with malformed IPTC may be rejected by WIC; in
     // that case continue with the lossless repair rewrite below, then retry the
     // property handler on the repaired file.
     #[cfg(windows)]
-    let initial_windows_handler_error = if expected.is_some() && matches!(extension.as_str(), "jpg" | "jpeg" | "jpe" | "tif" | "tiff") {
+    let initial_windows_handler_error = if expected.is_some() && matches!(extension.as_str(), "tif" | "tiff") {
         match crate::windows_metadata::write_system_keywords(path, &clean) {
             Ok(()) => return Ok(None),
             Err(error) => Some(format!("Initial Windows System.Keywords write failed: {error:#}")),
@@ -1318,7 +1831,7 @@ fn write_image_tags_inner(
         // with validated data. This is the source of truth for Explorer's Tags
         // property; embedded XMP/IPTC verification alone is not sufficient.
         #[cfg(windows)]
-        let shell_warning = if expected.is_some() && matches!(extension.as_str(), "jpg" | "jpeg" | "jpe" | "tif" | "tiff") {
+        let shell_warning = if expected.is_some() && matches!(extension.as_str(), "tif" | "tiff") {
             let initial_error = initial_windows_handler_error
                 .as_deref()
                 .unwrap_or("The initial Windows property-handler write was not attempted.");
@@ -1527,6 +2040,93 @@ mod tests {
     }
 
     #[test]
+    fn windows_jpeg_repair_stages_remove_unrecognized_metadata_progressively() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("source.jpg");
+        image::RgbImage::from_pixel(8, 8, image::Rgb([20, 40, 60]))
+            .save_with_format(&source, image::ImageFormat::Jpeg)
+            .unwrap();
+        let original = fs::read(&source).unwrap();
+
+        let mut with_metadata = original[..2].to_vec();
+        // Add an XMP APP1 marker and a Photoshop APP13 marker before the first
+        // existing JPEG marker. The sanitizer must remove these by stage.
+        let mut xmp_payload = XMP_HEADER.to_vec();
+        xmp_payload.extend_from_slice(b"<x:xmpmeta/>");
+        with_metadata.extend_from_slice(&jpeg_app1(&xmp_payload).unwrap());
+        with_metadata.extend_from_slice(&jpeg_app13(&photoshop_iptc_resource(&iptc_iim_keywords(&["old".into()]).unwrap()).unwrap()).unwrap());
+        with_metadata.extend_from_slice(&original[2..]);
+
+        let app13_only = sanitize_jpeg_for_windows_wic(&with_metadata, WindowsJpegRepairStage::RemoveApp13).unwrap();
+        let (segments, _) = parse_jpeg_header_segments(&app13_only).unwrap();
+        assert!(segments.iter().any(|segment| segment.marker == 0xE1));
+        assert!(!segments.iter().any(|segment| segment.marker == 0xED));
+        image::load_from_memory_with_format(&app13_only, image::ImageFormat::Jpeg).unwrap();
+
+        let app1_and_app13 = sanitize_jpeg_for_windows_wic(&with_metadata, WindowsJpegRepairStage::RemoveApp1AndApp13).unwrap();
+        let (segments, _) = parse_jpeg_header_segments(&app1_and_app13).unwrap();
+        assert!(!segments.iter().any(|segment| segment.marker == 0xE1 || segment.marker == 0xED));
+        image::load_from_memory_with_format(&app1_and_app13, image::ImageFormat::Jpeg).unwrap();
+    }
+
+    #[test]
+    fn jpeg_sanitizer_removes_app_metadata_between_scan_and_eoi() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("source.jpg");
+        image::RgbImage::from_pixel(8, 8, image::Rgb([20, 40, 60]))
+            .save_with_format(&source, image::ImageFormat::Jpeg)
+            .unwrap();
+        let original = fs::read(&source).unwrap();
+        let eoi = original
+            .windows(2)
+            .rposition(|pair| pair == [0xFF, 0xD9])
+            .expect("JPEG has an EOI marker");
+
+        let mut with_late_xmp = original[..eoi].to_vec();
+        let mut xmp_payload = XMP_HEADER.to_vec();
+        xmp_payload.extend_from_slice(b"<x:xmpmeta/>");
+        with_late_xmp.extend_from_slice(&jpeg_app1(&xmp_payload).unwrap());
+        with_late_xmp.extend_from_slice(&original[eoi..]);
+
+        let sanitized = sanitize_jpeg_for_windows_wic(
+            &with_late_xmp,
+            WindowsJpegRepairStage::DropAllApplicationMarkers,
+        )
+        .unwrap();
+        assert!(!sanitized.windows(XMP_HEADER.len()).any(|window| window == XMP_HEADER));
+        assert!(sanitized.ends_with(&[0xFF, 0xD9]));
+        image::load_from_memory_with_format(&sanitized, image::ImageFormat::Jpeg).unwrap();
+    }
+
+    #[test]
+    fn jpeg_sanitizer_preserves_scan_data_byte_for_byte() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("source.jpg");
+        image::RgbImage::from_pixel(8, 8, image::Rgb([20, 40, 60]))
+            .save_with_format(&source, image::ImageFormat::Jpeg)
+            .unwrap();
+        let original = fs::read(&source).unwrap();
+        let (segments, scan_start) = parse_jpeg_header_segments(&original).unwrap();
+        let sanitized = sanitize_jpeg_for_windows_wic(&original, WindowsJpegRepairStage::KeepOnlyKnownAppMarkers).unwrap();
+        let (sanitized_segments, sanitized_scan_start) = parse_jpeg_header_segments(&sanitized).unwrap();
+        assert_eq!(&original[scan_start..], &sanitized[sanitized_scan_start..]);
+        assert!(sanitized_segments.iter().all(|segment| {
+            !(0xE0..=0xEF).contains(&segment.marker) || matches!(segment.marker, 0xE0 | 0xE2 | 0xEE)
+        }));
+        image::load_from_memory_with_format(&sanitized, image::ImageFormat::Jpeg).unwrap();
+
+        let fully_stripped = sanitize_jpeg_for_windows_wic(
+            &original,
+            WindowsJpegRepairStage::DropAllApplicationMarkers,
+        ).unwrap();
+        let (fully_stripped_segments, _) = parse_jpeg_header_segments(&fully_stripped).unwrap();
+        assert!(fully_stripped_segments.iter().all(|segment| {
+            !(0xE0..=0xEF).contains(&segment.marker) && segment.marker != 0xFE
+        }));
+        image::load_from_memory_with_format(&fully_stripped, image::ImageFormat::Jpeg).unwrap();
+    }
+
+    #[test]
     fn xpkeywords_is_utf16le_semicolon_separated() {
         let value = xpkeywords_value(&["blue hair".into(), "1girl".into()]);
         assert_eq!(String::from_utf16(&value.chunks_exact(2).take(value.len() / 2 - 1).map(|p| u16::from_le_bytes([p[0], p[1]])).collect::<Vec<_>>()).unwrap(), "blue hair;1girl");
@@ -1561,6 +2161,65 @@ mod tests {
         // System.Keywords read-back. Ensure image pixels remain unchanged.
         let pixels_after = image::open(&path).unwrap().to_rgb8();
         assert_eq!(pixels_before, pixels_after);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_property_handler_repairs_jpeg_with_malformed_photoshop_app13() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("malformed-photoshop.jpg");
+        image::RgbImage::from_pixel(16, 16, image::Rgb([30, 80, 120]))
+            .save_with_format(&path, image::ImageFormat::Jpeg)
+            .unwrap();
+
+        let encoded = fs::read(&path).unwrap();
+        let (_, scan_start) = parse_jpeg_header_segments(&encoded).unwrap();
+        let mut malformed_irb = PHOTOSHOP_APP13_HEADER.to_vec();
+        // A Photoshop signature followed by an invalid resource block header
+        // exercises the WIC APP13 parser failure that this repair path handles.
+        malformed_irb.extend_from_slice(b"not-an-8BIM-resource");
+        let mut with_malformed_metadata = encoded[..scan_start].to_vec();
+        with_malformed_metadata.extend_from_slice(&jpeg_app13(&malformed_irb).unwrap());
+        with_malformed_metadata.extend_from_slice(&encoded[scan_start..]);
+        fs::write(&path, &with_malformed_metadata).unwrap();
+
+        let pixels_before = image::open(&path).unwrap().to_rgb8();
+        let signature = crate::original_files::file_signature(&path).unwrap();
+        let tags = vec!["1girl".to_owned(), "blue hair".to_owned()];
+        let warning = write_image_tags_if_unchanged(
+            &path,
+            &tags,
+            &signature,
+            TagSeparator::Semicolon,
+        )
+        .unwrap();
+
+        if let Some(warning) = warning {
+            assert!(
+                warning.contains("Windows Explorer tags were written and verified"),
+                "unexpected Windows metadata warning: {warning}"
+            );
+        }
+        crate::windows_metadata::verify_system_keywords(&path, &tags).unwrap();
+        let pixels_after = image::open(&path).unwrap().to_rgb8();
+        assert_eq!(pixels_before, pixels_after);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn replace_with_backup_moves_original_bytes_to_recovery_path() {
+        let directory = tempfile::tempdir().unwrap();
+        let destination = directory.path().join("source.jpg");
+        let replacement = directory.path().join("replacement.jpg");
+        let backup = directory.path().join("source.jpg.wd-tagger-original-backup");
+        fs::write(&destination, b"original bytes").unwrap();
+        fs::write(&replacement, b"updated bytes").unwrap();
+
+        atomic_replace_with_backup(&replacement, &destination, &backup).unwrap();
+
+        assert_eq!(fs::read(&destination).unwrap(), b"updated bytes");
+        assert_eq!(fs::read(&backup).unwrap(), b"original bytes");
+        assert!(!replacement.exists());
     }
 
     #[cfg(windows)]

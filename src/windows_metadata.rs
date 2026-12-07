@@ -92,6 +92,74 @@ pub(crate) fn write_system_keywords(path: &Path, tags: &[String]) -> Result<()> 
         .map_err(|_| anyhow::anyhow!("Windows property-handler worker panicked"))?
 }
 
+/// Verify the Windows Explorer keyword vector without modifying the image.
+pub(crate) fn verify_system_keywords(path: &Path, tags: &[String]) -> Result<()> {
+    let path = path.to_path_buf();
+    let tags = tags.to_vec();
+    thread::Builder::new()
+        .name("wd-tagger-windows-property-verify".to_owned())
+        .spawn(move || verify_system_keywords_on_thread(&path, &tags))
+        .context("Could not start the Windows property-verification worker")?
+        .join()
+        .map_err(|_| anyhow::anyhow!("Windows property-verification worker panicked"))?
+}
+
+fn verify_system_keywords_on_thread(path: &Path, tags: &[String]) -> Result<()> {
+    let init = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+    if init.0 < 0 {
+        bail!(
+            "Could not initialize the Windows COM apartment for metadata verification (HRESULT 0x{:08X})",
+            init.0 as u32
+        );
+    }
+    let _com = ComUninitialize;
+
+    let shell_path = shell_compatible_path(path)?;
+    let wide_path = shell_path
+        .as_os_str()
+        .encode_wide()
+        .chain(Some(0))
+        .collect::<Vec<_>>();
+    notify_shell_item_changed(&wide_path, true);
+
+    let store: IPropertyStore = unsafe {
+        SHGetPropertyStoreFromParsingName(
+            PCWSTR(wide_path.as_ptr()),
+            None::<&IBindCtx>,
+            GPS_DEFAULT,
+        )
+    }
+    .with_context(|| {
+        format!(
+            "Windows could not open the final System.Keywords property for {}",
+            shell_path.display()
+        )
+    })?;
+
+    let mut readback = unsafe { store.GetValue(&PKEY_Keywords) }
+        .with_context(|| format!("Windows could not read System.Keywords from {}", shell_path.display()))?;
+    let actual_result = unsafe { propvariant_string_vector(&readback) };
+    let clear_result = unsafe { PropVariantClear(&mut readback) };
+    let mut actual = actual_result
+        .with_context(|| format!("Windows returned an invalid System.Keywords value for {}", shell_path.display()))?;
+    clear_result.context("Could not release the Windows System.Keywords verification value")?;
+
+    let mut expected = tags.to_vec();
+    expected.sort_unstable();
+    expected.dedup();
+    actual.sort_unstable();
+    actual.dedup();
+    if actual != expected {
+        bail!(
+            "Final Windows System.Keywords verification failed for {}: expected {} tag(s), Windows returned {} tag(s)",
+            shell_path.display(),
+            expected.len(),
+            actual.len()
+        );
+    }
+    Ok(())
+}
+
 fn write_system_keywords_on_thread(path: &Path, tags: &[String]) -> Result<()> {
     // Shell metadata handlers are COM components. Use a dedicated STA so all
     // property-store interfaces are created, used, and released in one

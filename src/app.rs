@@ -8,7 +8,7 @@ use eframe::egui::{self, ColorImage, TextureHandle, TextureOptions};
 const PREVIEW_MAX_DIMENSION: u32 = 256;
 
 use crate::{
-    backend::{ImageTagResult, MODEL_REPOSITORIES, TaggerSettings, default_model, model_directory},
+    backend::{default_model, model_directory, ImageTagResult, MODEL_REPOSITORIES, TaggerSettings},
     categories::classify_tags,
     original_files::{FileSignature, collect_image_files, is_supported_image},
     tags::{TagSeparator, format_tags, parse_tags},
@@ -116,9 +116,7 @@ fn open_directory(path: &Path) -> std::io::Result<()> {
 
     #[cfg(all(unix, not(target_os = "macos")))]
     {
-        std::process::Command::new("xdg-open")
-            .arg(&resolved)
-            .spawn()?;
+        std::process::Command::new("xdg-open").arg(&resolved).spawn()?;
     }
 
     #[cfg(not(any(windows, unix)))]
@@ -179,88 +177,56 @@ impl WdTaggerApp {
                     self.progress = fraction.clamp(0.0, 1.0);
                 }
                 WorkerEvent::ImageProgress { index, total, path } => {
-                    self.status = format!(
-                        "Tagging image {index}/{total}: {}",
-                        path.file_name().unwrap_or_default().to_string_lossy()
-                    );
+                    self.status = format!("Tagging image {index}/{total}: {}", path.file_name().unwrap_or_default().to_string_lossy());
                     self.progress = index as f32 / total.max(1) as f32;
                 }
                 WorkerEvent::SignaturesDone(signatures) => {
                     let mut unavailable = 0;
                     for (path, signature) in signatures {
-                        if let Some(entry) = self.images.iter_mut().find(|entry| entry.path == path)
-                        {
-                            if signature.is_none() {
-                                unavailable += 1;
-                            }
+                        if let Some(entry) = self.images.iter_mut().find(|entry| entry.path == path) {
+                            if signature.is_none() { unavailable += 1; }
                             entry.signature = signature;
                         }
                     }
                     if unavailable > 0 {
-                        self.status = format!(
-                            "Could not capture a safety fingerprint for {unavailable} file(s); those files cannot be overwritten."
-                        );
+                        self.status = format!("Could not capture a safety fingerprint for {unavailable} file(s); those files cannot be overwritten.");
                     }
                 }
                 WorkerEvent::ImagesDone { results, errors } => {
                     for (path, result) in results {
-                        if let Some(entry) = self.images.iter_mut().find(|entry| entry.path == path)
-                        {
+                        if let Some(entry) = self.images.iter_mut().find(|entry| entry.path == path) {
                             entry.result = Some(result);
                         }
                     }
                     self.last_errors = errors;
                     self.busy = false;
                     self.progress = 1.0;
-                    let count = self
-                        .images
-                        .iter()
-                        .filter(|entry| entry.result.is_some())
-                        .count();
-                    self.status =
-                        format!("Tag generation finished. {count} image(s) have results.");
+                    let count = self.images.iter().filter(|entry| entry.result.is_some()).count();
+                    self.status = format!("Tag generation finished. {count} image(s) have results.");
                     if let Some(path) = self.active_image.clone() {
                         self.sync_image_editor(&path);
-                    } else if let Some(path) = self
-                        .images
-                        .iter()
-                        .find(|entry| entry.result.is_some())
-                        .map(|entry| entry.path.clone())
-                    {
+                    } else if let Some(path) = self.images.iter().find(|entry| entry.result.is_some()).map(|entry| entry.path.clone()) {
                         self.activate_image(path);
                     }
                 }
                 WorkerEvent::TextsDone { results, errors } => {
                     for (path, output) in results {
-                        if let Some(entry) = self.texts.iter_mut().find(|entry| entry.path == path)
-                        {
+                        if let Some(entry) = self.texts.iter_mut().find(|entry| entry.path == path) {
                             entry.output = Some(output);
                         }
                     }
                     self.last_errors = errors;
                     self.busy = false;
                     self.progress = 1.0;
-                    let count = self
-                        .texts
-                        .iter()
-                        .filter(|entry| entry.output.is_some())
-                        .count();
+                    let count = self.texts.iter().filter(|entry| entry.output.is_some()).count();
                     self.status = format!("Text processing finished. {count} file(s) processed.");
                     if let Some(path) = self.active_text.clone() {
                         self.sync_text_editor(&path);
-                    } else if let Some(path) = self
-                        .texts
-                        .iter()
-                        .find(|entry| entry.output.is_some())
-                        .map(|entry| entry.path.clone())
-                    {
+                    } else if let Some(path) = self.texts.iter().find(|entry| entry.output.is_some()).map(|entry| entry.path.clone()) {
                         self.activate_text(path);
                     }
                 }
-                WorkerEvent::OverwriteDone {
-                    results,
-                    preflight_error,
-                } => {
+                WorkerEvent::OverwriteDone { results, preflight_error } => {
                     self.busy = false;
                     if let Some(error) = preflight_error {
                         self.status = error;
@@ -280,58 +246,31 @@ impl WdTaggerApp {
                         for (path, result) in results {
                             match result {
                                 Ok((signature, warning)) => {
-                                    let tag_count = if let Some(entry) =
-                                        self.images.iter_mut().find(|entry| entry.path == path)
-                                    {
+                                    let tag_count = if let Some(entry) = self.images.iter_mut().find(|entry| entry.path == path) {
                                         entry.signature = Some(signature);
-                                        entry
-                                            .result
-                                            .as_ref()
-                                            .map(|result| result.tags.len())
-                                            .unwrap_or(0)
+                                        entry.result.as_ref().map(|result| result.tags.len()).unwrap_or(0)
                                     } else {
                                         0
                                     };
-                                    let extension = path
-                                        .extension()
-                                        .and_then(|ext| ext.to_str())
-                                        .map(str::to_ascii_lowercase)
-                                        .unwrap_or_default();
-                                    let is_jpeg_or_tiff = matches!(
-                                        extension.as_str(),
-                                        "jpg" | "jpeg" | "jpe" | "tif" | "tiff"
-                                    );
+                                    let extension = path.extension().and_then(|ext| ext.to_str()).map(str::to_ascii_lowercase).unwrap_or_default();
+                                    let is_jpeg_or_tiff = matches!(extension.as_str(), "jpg" | "jpeg" | "jpe" | "tif" | "tiff");
                                     match extension.as_str() {
                                         "png" => has_png = true,
                                         "webp" => has_webp = true,
                                         _ => {}
                                     }
-                                    if is_jpeg_or_tiff {
-                                        has_windows_tag_format = true;
-                                    }
+                                    if is_jpeg_or_tiff { has_windows_tag_format = true; }
                                     if cfg!(windows) {
                                         if warning.is_some() {
-                                            if is_jpeg_or_tiff {
-                                                windows_property_not_verified += 1;
-                                            }
-                                            if extension == "png" {
-                                                png_property_not_verified = true;
-                                            }
-                                            if extension == "webp" {
-                                                webp_property_not_verified = true;
-                                            }
+                                            if is_jpeg_or_tiff { windows_property_not_verified += 1; }
+                                            if extension == "png" { png_property_not_verified = true; }
+                                            if extension == "webp" { webp_property_not_verified = true; }
                                         } else {
                                             windows_property_verified += 1;
-                                            if is_jpeg_or_tiff {
-                                                windows_photo_property_verified += 1;
-                                            }
+                                            if is_jpeg_or_tiff { windows_photo_property_verified += 1; }
                                         }
                                     }
-                                    saved_details.push(format!(
-                                        "{} ({} tags)",
-                                        path.file_name().unwrap_or_default().to_string_lossy(),
-                                        tag_count
-                                    ));
+                                    saved_details.push(format!("{} ({} tags)", path.file_name().unwrap_or_default().to_string_lossy(), tag_count));
                                     if let Some(warning) = warning {
                                         warnings.push(format!("{}: {warning}", path.display()));
                                     }
@@ -342,17 +281,11 @@ impl WdTaggerApp {
                         }
                         let explorer_note = if cfg!(windows) {
                             if windows_property_not_verified > 0 {
-                                format!(
-                                    " Windows did not verify Explorer's System.Keywords property for {windows_property_not_verified} JPEG/TIFF file(s); see Warnings / errors. Embedded metadata was saved, but Explorer-visible Tags are not confirmed."
-                                )
+                                format!(" Windows did not verify Explorer's System.Keywords property for {windows_property_not_verified} JPEG/TIFF file(s); see Warnings / errors. Embedded metadata was saved, but Explorer-visible Tags are not confirmed.")
                             } else if has_windows_tag_format {
-                                format!(
-                                    " Windows System.Keywords was committed and read back for {windows_photo_property_verified} JPEG/TIFF file(s). Close and reopen Properties to refresh Explorer."
-                                )
+                                format!(" Windows System.Keywords was committed and read back for {windows_photo_property_verified} JPEG/TIFF file(s). Close and reopen Properties to refresh Explorer.")
                             } else if windows_property_verified > 0 {
-                                format!(
-                                    " Windows System.Keywords was committed and read back for {windows_property_verified} file(s)."
-                                )
+                                format!(" Windows System.Keywords was committed and read back for {windows_property_verified} file(s).")
                             } else {
                                 " This batch contains no JPEG/TIFF files covered by Microsoft's standard photo System.Keywords policy.".to_owned()
                             }
@@ -367,15 +300,8 @@ impl WdTaggerApp {
                             embedded_only_note.push_str(" WebP tags are embedded in XMP, but Windows System.Keywords was not verified for WebP.");
                         }
                         self.status = if updated == 0 {
-                            let first_error = errors
-                                .first()
-                                .map(|error| format!(" First error: {error}"))
-                                .unwrap_or_default();
-                            format!(
-                                "No image files were updated. {} error(s).{} Expand Warnings / errors for the full details.",
-                                errors.len(),
-                                first_error
-                            )
+                            let first_error = errors.first().map(|error| format!(" First error: {error}" )).unwrap_or_default();
+                            format!("No image files were updated. {} error(s).{} Expand Warnings / errors for the full details.", errors.len(), first_error)
                         } else {
                             format!(
                                 "Embedded and read back tags in {updated} file(s): {}. {} failure(s), {} Windows-property warning(s).{}{}",
@@ -418,9 +344,7 @@ impl WdTaggerApp {
     }
 
     fn sync_image_editor(&mut self, path: &Path) {
-        self.tag_editor = self
-            .images
-            .iter()
+        self.tag_editor = self.images.iter()
             .find(|entry| entry.path == path)
             .and_then(|entry| entry.result.as_ref())
             .map(|result| format_tags(&result.tags, self.settings.tag_separator))
@@ -433,26 +357,21 @@ impl WdTaggerApp {
     }
 
     fn sync_text_editor(&mut self, path: &Path) {
-        self.text_editor = self
-            .texts
-            .iter()
+        self.text_editor = self.texts.iter()
             .find(|entry| entry.path == path)
             .and_then(|entry| entry.output.clone())
             .unwrap_or_else(|| std::fs::read_to_string(path).unwrap_or_default());
     }
 
     fn add_image_paths(&mut self, paths: Vec<PathBuf>) {
-        if self.busy {
-            return;
-        }
+        if self.busy { return; }
         let mut added = Vec::new();
         for input in paths {
             let candidates = if input.is_dir() {
                 match collect_image_files(&input) {
                     Ok(paths) => paths,
                     Err(error) => {
-                        self.last_errors
-                            .push(format!("{}: {error}", input.display()));
+                        self.last_errors.push(format!("{}: {error}", input.display()));
                         Vec::new()
                     }
                 }
@@ -464,11 +383,7 @@ impl WdTaggerApp {
             for path in candidates {
                 let canonical = std::fs::canonicalize(&path).unwrap_or(path);
                 if !self.images.iter().any(|entry| entry.path == canonical) {
-                    self.images.push(ImageEntry {
-                        path: canonical.clone(),
-                        signature: None,
-                        result: None,
-                    });
+                    self.images.push(ImageEntry { path: canonical.clone(), signature: None, result: None });
                     added.push(canonical);
                 }
             }
@@ -478,10 +393,7 @@ impl WdTaggerApp {
                 self.activate_image(added[0].clone());
             }
             let count = added.len();
-            let _ = self
-                .worker
-                .commands
-                .send(WorkerCommand::CaptureSignatures { files: added });
+            let _ = self.worker.commands.send(WorkerCommand::CaptureSignatures { files: added });
             self.status = format!("Added {count} image(s). Capturing file fingerprints…");
         } else {
             self.status = "No new supported image files were found.".into();
@@ -489,29 +401,16 @@ impl WdTaggerApp {
     }
 
     fn add_text_paths(&mut self, paths: Vec<PathBuf>) {
-        if self.busy {
-            return;
-        }
+        if self.busy { return; }
         let mut added = Vec::new();
         for input in paths {
             let candidates = if input.is_dir() {
-                walkdir::WalkDir::new(&input)
-                    .follow_links(false)
-                    .into_iter()
+                walkdir::WalkDir::new(&input).follow_links(false).into_iter()
                     .filter_map(Result::ok)
-                    .filter(|entry| {
-                        entry.file_type().is_file()
-                            && entry
-                                .path()
-                                .extension()
-                                .is_some_and(|ext| ext.eq_ignore_ascii_case("txt"))
-                    })
+                    .filter(|entry| entry.file_type().is_file() && entry.path().extension().is_some_and(|ext| ext.eq_ignore_ascii_case("txt")))
                     .map(|entry| entry.path().to_path_buf())
                     .collect::<Vec<_>>()
-            } else if input
-                .extension()
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("txt"))
-            {
+            } else if input.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("txt")) {
                 vec![input]
             } else {
                 Vec::new()
@@ -519,18 +418,13 @@ impl WdTaggerApp {
             for path in candidates {
                 let canonical = std::fs::canonicalize(&path).unwrap_or(path);
                 if !self.texts.iter().any(|entry| entry.path == canonical) {
-                    self.texts.push(TextEntry {
-                        path: canonical.clone(),
-                        output: None,
-                    });
+                    self.texts.push(TextEntry { path: canonical.clone(), output: None });
                     added.push(canonical);
                 }
             }
         }
         if !added.is_empty() {
-            if self.active_text.is_none() {
-                self.activate_text(added[0].clone());
-            }
+            if self.active_text.is_none() { self.activate_text(added[0].clone()); }
             self.status = format!("Added {} text file(s).", added.len());
         } else {
             self.status = "No new TXT files were found.".into();
@@ -539,13 +433,8 @@ impl WdTaggerApp {
 
     fn handle_dropped_files(&mut self, ctx: &egui::Context) {
         let dropped = ctx.input(|input| input.raw.dropped_files.clone());
-        if dropped.is_empty() {
-            return;
-        }
-        let paths = dropped
-            .into_iter()
-            .map(|file| file.path().to_path_buf())
-            .collect::<Vec<_>>();
+        if dropped.is_empty() { return; }
+        let paths = dropped.into_iter().map(|file| file.path().to_path_buf()).collect::<Vec<_>>();
         match self.mode {
             Mode::Images => self.add_image_paths(paths),
             Mode::Text => self.add_text_paths(paths),
@@ -553,14 +442,8 @@ impl WdTaggerApp {
     }
 
     fn generate(&mut self) {
-        if self.busy {
-            return;
-        }
-        let files = self
-            .images
-            .iter()
-            .map(|entry| entry.path.clone())
-            .collect::<Vec<_>>();
+        if self.busy { return; }
+        let files = self.images.iter().map(|entry| entry.path.clone()).collect::<Vec<_>>();
         if files.is_empty() {
             self.status = "Add images before generating tags.".into();
             return;
@@ -569,30 +452,19 @@ impl WdTaggerApp {
         self.busy = true;
         self.progress = 0.0;
         self.status = "Starting image tagging…".into();
-        if self
-            .worker
-            .commands
-            .send(WorkerCommand::GenerateImages {
-                files,
-                model_repo: self.model_repo.clone(),
-                settings: self.settings.clone(),
-            })
-            .is_err()
-        {
+        if self.worker.commands.send(WorkerCommand::GenerateImages {
+            files,
+            model_repo: self.model_repo.clone(),
+            settings: self.settings.clone(),
+        }).is_err() {
             self.busy = false;
             self.status = "The background worker is not available.".into();
         }
     }
 
     fn process_texts(&mut self) {
-        if self.busy {
-            return;
-        }
-        let files = self
-            .texts
-            .iter()
-            .map(|entry| entry.path.clone())
-            .collect::<Vec<_>>();
+        if self.busy { return; }
+        let files = self.texts.iter().map(|entry| entry.path.clone()).collect::<Vec<_>>();
         if files.is_empty() {
             self.status = "Add TXT files before processing.".into();
             return;
@@ -600,15 +472,7 @@ impl WdTaggerApp {
         self.last_errors.clear();
         self.busy = true;
         self.progress = 0.0;
-        if self
-            .worker
-            .commands
-            .send(WorkerCommand::ProcessTexts {
-                files,
-                settings: self.settings.clone(),
-            })
-            .is_err()
-        {
+        if self.worker.commands.send(WorkerCommand::ProcessTexts { files, settings: self.settings.clone() }).is_err() {
             self.busy = false;
             self.status = "The background worker is not available.".into();
         } else {
@@ -617,41 +481,26 @@ impl WdTaggerApp {
     }
 
     fn active_image_index(&self) -> Option<usize> {
-        self.active_image
-            .as_ref()
-            .and_then(|path| self.images.iter().position(|entry| &entry.path == path))
+        self.active_image.as_ref().and_then(|path| self.images.iter().position(|entry| &entry.path == path))
     }
 
     fn active_text_index(&self) -> Option<usize> {
-        self.active_text
-            .as_ref()
-            .and_then(|path| self.texts.iter().position(|entry| &entry.path == path))
+        self.active_text.as_ref().and_then(|path| self.texts.iter().position(|entry| &entry.path == path))
     }
 
     fn selected_or_all_tagged_images(&self) -> Vec<usize> {
-        self.images
-            .iter()
-            .enumerate()
+        self.images.iter().enumerate()
             .filter(|(_, entry)| entry.result.is_some())
-            .filter(|(_, entry)| {
-                self.selected_images.is_empty() || self.selected_images.contains(&entry.path)
-            })
+            .filter(|(_, entry)| self.selected_images.is_empty() || self.selected_images.contains(&entry.path))
             .map(|(index, _)| index)
             .collect()
     }
 
     fn apply_editor(&mut self) {
         if let Some(index) = self.active_image_index() {
-            let filename = self.images[index]
-                .path
-                .file_name()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .into_owned();
+            let filename = self.images[index].path.file_name().unwrap_or_default().to_string_lossy().into_owned();
             let tags = parse_tags(&self.tag_editor);
-            let result = self.images[index]
-                .result
-                .get_or_insert_with(ImageTagResult::default);
+            let result = self.images[index].result.get_or_insert_with(ImageTagResult::default);
             result.tags = tags;
             self.status = format!("Updated tags for {filename}.");
         }
@@ -676,9 +525,7 @@ impl WdTaggerApp {
                 } else {
                     let mut seen = result.tags.iter().cloned().collect::<HashSet<_>>();
                     for tag in &changes {
-                        if seen.insert(tag.clone()) {
-                            result.tags.push(tag.clone());
-                        }
+                        if seen.insert(tag.clone()) { result.tags.push(tag.clone()); }
                     }
                 }
             }
@@ -699,17 +546,11 @@ impl WdTaggerApp {
         };
         self.images.retain(|entry| !remove.contains(&entry.path));
         self.selected_images.clear();
-        if self
-            .active_image
-            .as_ref()
-            .is_some_and(|path| remove.contains(path))
-        {
+        if self.active_image.as_ref().is_some_and(|path| remove.contains(path)) {
             self.active_image = self.images.first().map(|entry| entry.path.clone());
             self.preview = None;
             self.tag_editor.clear();
-            if let Some(path) = self.active_image.clone() {
-                self.sync_image_editor(&path);
-            }
+            if let Some(path) = self.active_image.clone() { self.sync_image_editor(&path); }
         }
         self.status = format!("Removed {} image(s) from the batch.", remove.len());
     }
@@ -722,16 +563,10 @@ impl WdTaggerApp {
         };
         self.texts.retain(|entry| !remove.contains(&entry.path));
         self.selected_texts.clear();
-        if self
-            .active_text
-            .as_ref()
-            .is_some_and(|path| remove.contains(path))
-        {
+        if self.active_text.as_ref().is_some_and(|path| remove.contains(path)) {
             self.active_text = self.texts.first().map(|entry| entry.path.clone());
             self.text_editor.clear();
-            if let Some(path) = self.active_text.clone() {
-                self.sync_text_editor(&path);
-            }
+            if let Some(path) = self.active_text.clone() { self.sync_text_editor(&path); }
         }
         self.status = format!("Removed {} text file(s) from the batch.", remove.len());
     }
@@ -875,116 +710,56 @@ impl WdTaggerApp {
             .show(root_ui, |ui| {
                 ui.heading("Image batch");
                 ui.horizontal(|ui| {
-                    if ui
-                        .add_enabled(!self.busy, egui::Button::new("Add images…"))
-                        .clicked()
-                    {
-                        if let Some(files) = egui_file_dialog_images() {
-                            self.add_image_paths(files);
-                        }
+                    if ui.add_enabled(!self.busy, egui::Button::new("Add images…")).clicked() {
+                        if let Some(files) = egui_file_dialog_images() { self.add_image_paths(files); }
                     }
-                    if ui
-                        .add_enabled(!self.busy, egui::Button::new("Add folder…"))
-                        .clicked()
-                    {
-                        if let Some(folder) = rfd::FileDialog::new().pick_folder() {
-                            self.add_image_paths(vec![folder]);
-                        }
+                    if ui.add_enabled(!self.busy, egui::Button::new("Add folder…")).clicked() {
+                        if let Some(folder) = rfd::FileDialog::new().pick_folder() { self.add_image_paths(vec![folder]); }
                     }
                 });
                 ui.horizontal(|ui| {
-                    if ui.button("Select all").clicked() {
-                        self.selected_images =
-                            self.images.iter().map(|entry| entry.path.clone()).collect();
-                    }
-                    if ui.button("None").clicked() {
-                        self.selected_images.clear();
-                    }
-                    if ui
-                        .add_enabled(!self.busy, egui::Button::new("Remove"))
-                        .clicked()
-                    {
-                        self.remove_images();
-                    }
+                    if ui.button("Select all").clicked() { self.selected_images = self.images.iter().map(|entry| entry.path.clone()).collect(); }
+                    if ui.button("None").clicked() { self.selected_images.clear(); }
+                    if ui.add_enabled(!self.busy, egui::Button::new("Remove")).clicked() { self.remove_images(); }
                 });
                 ui.horizontal(|ui| {
-                    if ui
-                        .add_enabled(!self.busy, egui::Button::new("↑ Move up"))
-                        .clicked()
-                    {
-                        self.move_selected(-1);
-                    }
-                    if ui
-                        .add_enabled(!self.busy, egui::Button::new("↓ Move down"))
-                        .clicked()
-                    {
-                        self.move_selected(1);
-                    }
-                    if ui
-                        .add_enabled(!self.busy, egui::Button::new("Clear"))
-                        .clicked()
-                    {
-                        self.images.clear();
-                        self.selected_images.clear();
-                        self.active_image = None;
-                        self.preview = None;
-                        self.tag_editor.clear();
+                    if ui.add_enabled(!self.busy, egui::Button::new("↑ Move up")).clicked() { self.move_selected(-1); }
+                    if ui.add_enabled(!self.busy, egui::Button::new("↓ Move down")).clicked() { self.move_selected(1); }
+                    if ui.add_enabled(!self.busy, egui::Button::new("Clear")).clicked() {
+                        self.images.clear(); self.selected_images.clear(); self.active_image = None; self.preview = None; self.tag_editor.clear();
                         self.status = "Image batch cleared.".into();
                     }
                 });
                 ui.separator();
-                ui.label(format!(
-                    "{} image(s) · {} selected",
-                    self.images.len(),
-                    self.selected_images.len()
-                ));
+                ui.label(format!("{} image(s) · {} selected", self.images.len(), self.selected_images.len()));
                 ui.push_id("wd-image-queue-scroll-scope", |ui| {
                     egui::ScrollArea::vertical()
-                        .id_salt("wd-image-queue-scroll")
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| {
-                            for index in 0..self.images.len() {
-                                let path = self.images[index].path.clone();
-                                let selected = self.selected_images.contains(&path);
-                                let active = self.active_image.as_ref() == Some(&path);
-                                let tagged = self.images[index].result.is_some();
-                                let signature_ok = self.images[index].signature.is_some();
-                                ui.horizontal(|ui| {
-                                    let mut checked = selected;
-                                    if ui.checkbox(&mut checked, "").changed() {
-                                        if checked {
-                                            self.selected_images.insert(path.clone());
-                                        } else {
-                                            self.selected_images.remove(&path);
-                                        }
-                                    }
-                                    let label =
-                                        path.file_name().unwrap_or_default().to_string_lossy();
-                                    let prefix = if tagged {
-                                        "● "
-                                    } else if signature_ok {
-                                        "○ "
-                                    } else {
-                                        "◌ "
-                                    };
-                                    if ui
-                                        .selectable_label(active, format!("{prefix}{label}"))
-                                        .clicked()
-                                    {
-                                        self.activate_image(path.clone());
-                                    }
-                                });
-                            }
-                        });
+                    .id_salt("wd-image-queue-scroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        for index in 0..self.images.len() {
+                            let path = self.images[index].path.clone();
+                            let selected = self.selected_images.contains(&path);
+                            let active = self.active_image.as_ref() == Some(&path);
+                            let tagged = self.images[index].result.is_some();
+                            let signature_ok = self.images[index].signature.is_some();
+                            ui.horizontal(|ui| {
+                                let mut checked = selected;
+                                if ui.checkbox(&mut checked, "").changed() {
+                                    if checked { self.selected_images.insert(path.clone()); }
+                                    else { self.selected_images.remove(&path); }
+                                }
+                                let label = path.file_name().unwrap_or_default().to_string_lossy();
+                                let prefix = if tagged { "● " } else if signature_ok { "○ " } else { "◌ " };
+                                if ui.selectable_label(active, format!("{prefix}{label}")).clicked() {
+                                    self.activate_image(path.clone());
+                                }
+                            });
+                        }
+                    });
                 });
                 ui.separator();
-                ui.label(
-                    egui::RichText::new(
-                        "Drop image files or folders anywhere in this window to add them.",
-                    )
-                    .small()
-                    .weak(),
-                );
+                ui.label(egui::RichText::new("Drop image files or folders anywhere in this window to add them.").small().weak());
             });
     }
 
@@ -996,111 +771,54 @@ impl WdTaggerApp {
             .show(root_ui, |ui| {
                 ui.heading("TXT batch");
                 ui.horizontal(|ui| {
-                    if ui
-                        .add_enabled(!self.busy, egui::Button::new("Add TXT…"))
-                        .clicked()
-                    {
-                        if let Some(files) = rfd::FileDialog::new()
-                            .add_filter("Text files", &["txt"])
-                            .pick_files()
-                        {
-                            self.add_text_paths(files);
-                        }
+                    if ui.add_enabled(!self.busy, egui::Button::new("Add TXT…")).clicked() {
+                        if let Some(files) = rfd::FileDialog::new().add_filter("Text files", &["txt"]).pick_files() { self.add_text_paths(files); }
                     }
-                    if ui
-                        .add_enabled(!self.busy, egui::Button::new("Add folder…"))
-                        .clicked()
-                    {
-                        if let Some(folder) = rfd::FileDialog::new().pick_folder() {
-                            self.add_text_paths(vec![folder]);
-                        }
+                    if ui.add_enabled(!self.busy, egui::Button::new("Add folder…")).clicked() {
+                        if let Some(folder) = rfd::FileDialog::new().pick_folder() { self.add_text_paths(vec![folder]); }
                     }
                 });
                 ui.horizontal(|ui| {
-                    if ui.button("Select all").clicked() {
-                        self.selected_texts =
-                            self.texts.iter().map(|entry| entry.path.clone()).collect();
-                    }
-                    if ui.button("None").clicked() {
-                        self.selected_texts.clear();
-                    }
-                    if ui
-                        .add_enabled(!self.busy, egui::Button::new("Remove"))
-                        .clicked()
-                    {
-                        self.remove_texts();
-                    }
+                    if ui.button("Select all").clicked() { self.selected_texts = self.texts.iter().map(|entry| entry.path.clone()).collect(); }
+                    if ui.button("None").clicked() { self.selected_texts.clear(); }
+                    if ui.add_enabled(!self.busy, egui::Button::new("Remove")).clicked() { self.remove_texts(); }
                 });
-                if ui
-                    .add_enabled(!self.busy, egui::Button::new("Clear batch"))
-                    .clicked()
-                {
-                    self.texts.clear();
-                    self.selected_texts.clear();
-                    self.active_text = None;
-                    self.text_editor.clear();
+                if ui.add_enabled(!self.busy, egui::Button::new("Clear batch")).clicked() {
+                    self.texts.clear(); self.selected_texts.clear(); self.active_text = None; self.text_editor.clear();
                 }
                 ui.separator();
-                ui.label(format!(
-                    "{} text file(s) · {} selected",
-                    self.texts.len(),
-                    self.selected_texts.len()
-                ));
+                ui.label(format!("{} text file(s) · {} selected", self.texts.len(), self.selected_texts.len()));
                 ui.push_id("wd-text-queue-scroll-scope", |ui| {
                     egui::ScrollArea::vertical()
-                        .id_salt("wd-text-queue-scroll")
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| {
-                            for index in 0..self.texts.len() {
-                                let path = self.texts[index].path.clone();
-                                let selected = self.selected_texts.contains(&path);
-                                let active = self.active_text.as_ref() == Some(&path);
-                                let processed = self.texts[index].output.is_some();
-                                ui.horizontal(|ui| {
-                                    let mut checked = selected;
-                                    if ui.checkbox(&mut checked, "").changed() {
-                                        if checked {
-                                            self.selected_texts.insert(path.clone());
-                                        } else {
-                                            self.selected_texts.remove(&path);
-                                        }
-                                    }
-                                    let prefix = if processed { "● " } else { "○ " };
-                                    if ui
-                                        .selectable_label(
-                                            active,
-                                            format!(
-                                                "{prefix}{}",
-                                                path.file_name()
-                                                    .unwrap_or_default()
-                                                    .to_string_lossy()
-                                            ),
-                                        )
-                                        .clicked()
-                                    {
-                                        self.activate_text(path.clone());
-                                    }
-                                });
-                            }
-                        });
+                    .id_salt("wd-text-queue-scroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        for index in 0..self.texts.len() {
+                            let path = self.texts[index].path.clone();
+                            let selected = self.selected_texts.contains(&path);
+                            let active = self.active_text.as_ref() == Some(&path);
+                            let processed = self.texts[index].output.is_some();
+                            ui.horizontal(|ui| {
+                                let mut checked = selected;
+                                if ui.checkbox(&mut checked, "").changed() {
+                                    if checked { self.selected_texts.insert(path.clone()); }
+                                    else { self.selected_texts.remove(&path); }
+                                }
+                                let prefix = if processed { "● " } else { "○ " };
+                                if ui.selectable_label(active, format!("{prefix}{}", path.file_name().unwrap_or_default().to_string_lossy())).clicked() {
+                                    self.activate_text(path.clone());
+                                }
+                            });
+                        }
+                    });
                 });
                 ui.separator();
-                ui.label(
-                    egui::RichText::new("Drop TXT files or folders anywhere in this window.")
-                        .small()
-                        .weak(),
-                );
+                ui.label(egui::RichText::new("Drop TXT files or folders anywhere in this window.").small().weak());
             });
     }
 
     fn ensure_preview(&mut self, ctx: &egui::Context, path: &Path) {
-        if self
-            .preview
-            .as_ref()
-            .is_some_and(|(cached_path, _)| cached_path == path)
-        {
-            return;
-        }
+        if self.preview.as_ref().is_some_and(|(cached_path, _)| cached_path == path) { return; }
         // `image::open` fully decodes the file before returning; the decoder and
         // file handle are dropped here. The cached TextureHandle contains only
         // GPU texture data, not an open handle to the original image.
@@ -1111,11 +829,7 @@ impl WdTaggerApp {
                 let thumbnail = create_preview_thumbnail(&image);
                 let size = [thumbnail.width() as usize, thumbnail.height() as usize];
                 let color = ColorImage::from_rgb(size, thumbnail.as_raw());
-                let texture = ctx.load_texture(
-                    format!("wd-preview:{}", path.display()),
-                    color,
-                    TextureOptions::LINEAR,
-                );
+                let texture = ctx.load_texture(format!("wd-preview:{}", path.display()), color, TextureOptions::LINEAR);
                 self.preview = Some((path.to_path_buf(), texture));
             }
             Err(error) => {
@@ -1131,11 +845,7 @@ impl WdTaggerApp {
         ui.horizontal(|ui| {
             ui.heading("Image preview");
             if let Some(path) = &self.active_image {
-                ui.label(
-                    egui::RichText::new(path.display().to_string())
-                        .small()
-                        .weak(),
-                );
+                ui.label(egui::RichText::new(path.display().to_string()).small().weak());
             }
         });
         ui.separator();
@@ -1148,12 +858,12 @@ impl WdTaggerApp {
         } else {
             ui.push_id("wd-image-workspace-scroll-scope", |ui| {
                 egui::ScrollArea::vertical()
-                    .id_salt("wd-image-workspace-scroll")
-                    .show(ui, |ui| {
-                        self.show_preview(ctx, ui);
-                        ui.separator();
-                        self.show_image_inspector(ui);
-                    });
+                .id_salt("wd-image-workspace-scroll")
+                .show(ui, |ui| {
+                    self.show_preview(ctx, ui);
+                    ui.separator();
+                    self.show_image_inspector(ui);
+                });
             });
         }
     }
@@ -1164,11 +874,11 @@ impl WdTaggerApp {
             if let Some((_, texture)) = &self.preview {
                 ui.push_id("wd-image-preview-scroll-scope", |ui| {
                     egui::ScrollArea::both()
-                        .id_salt("wd-image-preview-scroll")
-                        .auto_shrink([true, true])
-                        .show(ui, |ui| {
-                            ui.image((texture.id(), texture.resolution_vec2()));
-                        });
+                    .id_salt("wd-image-preview-scroll")
+                    .auto_shrink([true, true])
+                    .show(ui, |ui| {
+                        ui.image((texture.id(), texture.resolution_vec2()));
+                    });
                 });
             }
         } else {
@@ -1206,34 +916,20 @@ impl WdTaggerApp {
                 let (groups, unclassified) = classify_tags(&result.tags);
                 ui.push_id("wd-generated-tag-groups-scroll-scope", |ui| {
                     egui::ScrollArea::vertical()
-                        .id_salt("wd-generated-tag-groups-scroll")
-                        .max_height(210.0)
-                        .show(ui, |ui| {
-                            for group in groups {
-                                egui::CollapsingHeader::new(format!(
-                                    "{} ({})",
-                                    group.name,
-                                    group.tags.len()
-                                ))
+                    .id_salt("wd-generated-tag-groups-scroll")
+                    .max_height(210.0)
+                    .show(ui, |ui| {
+                        for group in groups {
+                            egui::CollapsingHeader::new(format!("{} ({})", group.name, group.tags.len()))
                                 .default_open(false)
-                                .show(ui, |ui| {
-                                    ui.label(format_tags(&group.tags, self.settings.tag_separator));
-                                });
-                            }
-                            if !unclassified.is_empty() {
-                                egui::CollapsingHeader::new(format!(
-                                    "Unclassified ({})",
-                                    unclassified.len()
-                                ))
+                                .show(ui, |ui| { ui.label(format_tags(&group.tags, self.settings.tag_separator)); });
+                        }
+                        if !unclassified.is_empty() {
+                            egui::CollapsingHeader::new(format!("Unclassified ({})", unclassified.len()))
                                 .default_open(false)
-                                .show(ui, |ui| {
-                                    ui.label(format_tags(
-                                        &unclassified,
-                                        self.settings.tag_separator,
-                                    ));
-                                });
-                            }
-                        });
+                                .show(ui, |ui| { ui.label(format_tags(&unclassified, self.settings.tag_separator)); });
+                        }
+                    });
                 });
             } else {
                 ui.label("No generated tags for the active image yet.");
@@ -1248,77 +944,50 @@ impl WdTaggerApp {
             TagSeparator::Semicolon => "tag; another tag; 1girl; blue hair",
             TagSeparator::CommaSpace => "tag, another tag, 1girl, blue hair",
         };
-        ui.add(
-            egui::TextEdit::multiline(&mut self.tag_editor)
-                .desired_rows(5)
+        ui.add(egui::TextEdit::multiline(&mut self.tag_editor)
+            .desired_rows(5)
+            .desired_width(f32::INFINITY)
+            .hint_text(tag_hint));
+        if ui.button("Apply edits to active image").clicked() { self.apply_editor(); }
+
+        ui.separator();
+        egui::CollapsingHeader::new("Batch tag editing").default_open(false).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.selectable_value(&mut self.batch_remove, false, "Add tags");
+                ui.selectable_value(&mut self.batch_remove, true, "Remove tags");
+            });
+            ui.add(egui::TextEdit::singleline(&mut self.batch_editor)
                 .desired_width(f32::INFINITY)
-                .hint_text(tag_hint),
-        );
-        if ui.button("Apply edits to active image").clicked() {
-            self.apply_editor();
-        }
+                .hint_text(match self.settings.tag_separator {
+                    TagSeparator::Semicolon => "tag; another tag",
+                    TagSeparator::CommaSpace => "tag, another tag",
+                }));
+            let target = if self.selected_images.is_empty() { "all tagged images" } else { "selected tagged images" };
+            ui.label(format!("Target: {target}"));
+            if ui.button("Apply batch edit").clicked() { self.apply_batch_edit(); }
+        });
 
         ui.separator();
-        egui::CollapsingHeader::new("Batch tag editing")
-            .default_open(false)
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.selectable_value(&mut self.batch_remove, false, "Add tags");
-                    ui.selectable_value(&mut self.batch_remove, true, "Remove tags");
-                });
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.batch_editor)
-                        .desired_width(f32::INFINITY)
-                        .hint_text(match self.settings.tag_separator {
-                            TagSeparator::Semicolon => "tag; another tag",
-                            TagSeparator::CommaSpace => "tag, another tag",
-                        }),
-                );
-                let target = if self.selected_images.is_empty() {
-                    "all tagged images"
-                } else {
-                    "selected tagged images"
-                };
-                ui.label(format!("Target: {target}"));
-                if ui.button("Apply batch edit").clicked() {
-                    self.apply_batch_edit();
+        egui::CollapsingHeader::new("Tag statistics").default_open(false).show(ui, |ui| {
+            let mut counts: HashMap<String, usize> = HashMap::new();
+            for entry in &self.images {
+                if let Some(result) = &entry.result {
+                    for tag in &result.tags { *counts.entry(tag.clone()).or_default() += 1; }
                 }
-            });
-
-        ui.separator();
-        egui::CollapsingHeader::new("Tag statistics")
-            .default_open(false)
-            .show(ui, |ui| {
-                let mut counts: HashMap<String, usize> = HashMap::new();
-                for entry in &self.images {
-                    if let Some(result) = &entry.result {
-                        for tag in &result.tags {
-                            *counts.entry(tag.clone()).or_default() += 1;
-                        }
-                    }
-                }
-                let mut counts = counts.into_iter().collect::<Vec<_>>();
-                counts.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-                ui.label(format!(
-                    "{} unique tags across {} tagged images",
-                    counts.len(),
-                    self.images
-                        .iter()
-                        .filter(|entry| entry.result.is_some())
-                        .count()
-                ));
-                for (tag, count) in counts.into_iter().take(30) {
-                    ui.label(format!("{tag}  × {count}"));
-                }
-            });
+            }
+            let mut counts = counts.into_iter().collect::<Vec<_>>();
+            counts.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            ui.label(format!("{} unique tags across {} tagged images", counts.len(), self.images.iter().filter(|entry| entry.result.is_some()).count()));
+            for (tag, count) in counts.into_iter().take(30) {
+                ui.label(format!("{tag}  × {count}"));
+            }
+        });
 
         if !self.last_errors.is_empty() {
             egui::CollapsingHeader::new(format!("Warnings / errors ({})", self.last_errors.len()))
                 .default_open(true)
                 .show(ui, |ui| {
-                    for error in &self.last_errors {
-                        ui.label(egui::RichText::new(error).color(egui::Color32::LIGHT_RED));
-                    }
+                    for error in &self.last_errors { ui.label(egui::RichText::new(error).color(egui::Color32::LIGHT_RED)); }
                 });
         }
     }
@@ -1329,11 +998,9 @@ impl WdTaggerApp {
         ui.separator();
         if let Some(path) = self.active_text.clone() {
             ui.label(path.display().to_string());
-            ui.add(
-                egui::TextEdit::multiline(&mut self.text_editor)
-                    .desired_rows(22)
-                    .desired_width(f32::INFINITY),
-            );
+            ui.add(egui::TextEdit::multiline(&mut self.text_editor)
+                .desired_rows(22)
+                .desired_width(f32::INFINITY));
             ui.horizontal(|ui| {
                 if ui.button("Apply edits to active TXT").clicked() {
                     if let Some(index) = self.active_text_index() {
@@ -1341,42 +1008,27 @@ impl WdTaggerApp {
                         self.status = "Updated the active TXT output.".into();
                     }
                 }
-                if ui.button("Export TXT ZIP…").clicked() {
-                    self.export_texts();
-                }
+                if ui.button("Export TXT ZIP…").clicked() { self.export_texts(); }
             });
         } else {
-            ui.centered_and_justified(|ui| {
-                ui.label("Add TXT files, select one, and process the batch.");
-            });
+            ui.centered_and_justified(|ui| { ui.label("Add TXT files, select one, and process the batch."); });
         }
         if !self.last_errors.is_empty() {
             ui.separator();
-            egui::CollapsingHeader::new(format!("Warnings / errors ({})", self.last_errors.len()))
-                .default_open(true)
-                .show(ui, |ui| {
-                    for error in &self.last_errors {
-                        ui.label(error);
-                    }
-                });
+            egui::CollapsingHeader::new(format!("Warnings / errors ({})", self.last_errors.len())).default_open(true).show(ui, |ui| {
+                for error in &self.last_errors { ui.label(error); }
+            });
         }
     }
 
     fn overwrite_targets(&self) -> Result<Vec<(PathBuf, Vec<String>, FileSignature)>, String> {
         let indexes = self.selected_or_all_tagged_images();
-        if indexes.is_empty() {
-            return Err("There are no tagged images to overwrite.".into());
-        }
+        if indexes.is_empty() { return Err("There are no tagged images to overwrite.".into()); }
         let mut items = Vec::new();
         for index in indexes {
             let entry = &self.images[index];
             let result = entry.result.as_ref().expect("filtered tagged entry");
-            let signature = entry.signature.clone().ok_or_else(|| {
-                format!(
-                    "No import fingerprint is available for {}. Remove and add this file again.",
-                    entry.path.display()
-                )
-            })?;
+            let signature = entry.signature.clone().ok_or_else(|| format!("No import fingerprint is available for {}. Remove and add this file again.", entry.path.display()))?;
             items.push((entry.path.clone(), result.tags.clone(), signature));
         }
         Ok(items)
@@ -1386,8 +1038,7 @@ impl WdTaggerApp {
         // Persist the active editor buffer before collecting overwrite targets.
         // Without this, text visible in the editor could differ from result.tags
         // until the user separately pressed "Apply edits to active image".
-        let active_has_result = self
-            .active_image_index()
+        let active_has_result = self.active_image_index()
             .is_some_and(|index| self.images[index].result.is_some());
         if active_has_result {
             self.apply_editor();
@@ -1398,15 +1049,10 @@ impl WdTaggerApp {
                 self.busy = true;
                 self.progress = 0.0;
                 self.status = "Verifying and overwriting original files…".into();
-                if self
-                    .worker
-                    .commands
-                    .send(WorkerCommand::OverwriteOriginals {
-                        items,
-                        separator: self.settings.tag_separator,
-                    })
-                    .is_err()
-                {
+                if self.worker.commands.send(WorkerCommand::OverwriteOriginals {
+                    items,
+                    separator: self.settings.tag_separator,
+                }).is_err() {
                     self.busy = false;
                     self.status = "The background worker is not available.".into();
                 }
@@ -1425,40 +1071,21 @@ impl WdTaggerApp {
         for index in indexes {
             let entry = &self.images[index];
             let Some(signature) = entry.signature.clone() else {
-                self.status = format!(
-                    "No import fingerprint is available for {}. Remove and add this file again.",
-                    entry.path.display()
-                );
+                self.status = format!("No import fingerprint is available for {}. Remove and add this file again.", entry.path.display());
                 return;
             };
-            let tags = entry
-                .result
-                .as_ref()
-                .expect("filtered tagged entry")
-                .tags
-                .clone();
+            let tags = entry.result.as_ref().expect("filtered tagged entry").tags.clone();
             items.push((entry.path.clone(), tags, signature));
         }
-        let Some(destination) = rfd::FileDialog::new()
-            .set_file_name("tagged-images.zip")
-            .add_filter("ZIP archive", &["zip"])
-            .save_file()
-        else {
-            return;
-        };
+        let Some(destination) = rfd::FileDialog::new().set_file_name("tagged-images.zip").add_filter("ZIP archive", &["zip"]).save_file() else { return; };
         self.busy = true;
         self.progress = 0.0;
         self.status = "Creating updated image copies ZIP…".into();
-        if self
-            .worker
-            .commands
-            .send(WorkerCommand::ExportImagesZip {
-                items,
-                destination,
-                separator: self.settings.tag_separator,
-            })
-            .is_err()
-        {
+        if self.worker.commands.send(WorkerCommand::ExportImagesZip {
+            items,
+            destination,
+            separator: self.settings.tag_separator,
+        }).is_err() {
             self.busy = false;
             self.status = "The background worker is not available.".into();
         }
@@ -1470,78 +1097,40 @@ impl WdTaggerApp {
             self.status = "There are no generated image tags to export.".into();
             return;
         }
-        let items = indexes
-            .into_iter()
-            .map(|index| {
-                let entry = &self.images[index];
-                let output_path = entry.path.with_extension("txt");
-                let output = entry
-                    .result
-                    .as_ref()
-                    .map(|result| format_tags(&result.tags, self.settings.tag_separator))
-                    .unwrap_or_default();
-                (output_path, output)
-            })
-            .collect::<Vec<_>>();
-        let Some(destination) = rfd::FileDialog::new()
-            .set_file_name("image-tags.zip")
-            .add_filter("ZIP archive", &["zip"])
-            .save_file()
-        else {
-            return;
-        };
+        let items = indexes.into_iter().map(|index| {
+            let entry = &self.images[index];
+            let output_path = entry.path.with_extension("txt");
+            let output = entry.result.as_ref()
+                .map(|result| format_tags(&result.tags, self.settings.tag_separator))
+                .unwrap_or_default();
+            (output_path, output)
+        }).collect::<Vec<_>>();
+        let Some(destination) = rfd::FileDialog::new().set_file_name("image-tags.zip").add_filter("ZIP archive", &["zip"]).save_file() else { return; };
         self.busy = true;
         self.status = "Creating image tag TXT ZIP…".into();
-        if self
-            .worker
-            .commands
-            .send(WorkerCommand::ExportTextsZip { items, destination })
-            .is_err()
-        {
+        if self.worker.commands.send(WorkerCommand::ExportTextsZip { items, destination }).is_err() {
             self.busy = false;
             self.status = "The background worker is not available.".into();
         }
     }
 
     fn export_texts(&mut self) {
-        let items = self
-            .texts
-            .iter()
-            .filter_map(|entry| {
-                entry
-                    .output
-                    .as_ref()
-                    .map(|output| (entry.path.clone(), output.clone()))
-            })
-            .collect::<Vec<_>>();
+        let items = self.texts.iter().filter_map(|entry| entry.output.as_ref().map(|output| (entry.path.clone(), output.clone()))).collect::<Vec<_>>();
         if items.is_empty() {
             self.status = "Process at least one TXT file before exporting.".into();
             return;
         }
-        let Some(destination) = rfd::FileDialog::new()
-            .set_file_name("tagged-text-files.zip")
-            .add_filter("ZIP archive", &["zip"])
-            .save_file()
-        else {
-            return;
-        };
+        let Some(destination) = rfd::FileDialog::new().set_file_name("tagged-text-files.zip").add_filter("ZIP archive", &["zip"]).save_file() else { return; };
         self.busy = true;
         self.status = "Creating TXT ZIP…".into();
-        if self
-            .worker
-            .commands
-            .send(WorkerCommand::ExportTextsZip { items, destination })
-            .is_err()
-        {
+        if self.worker.commands.send(WorkerCommand::ExportTextsZip { items, destination }).is_err() {
             self.busy = false;
             self.status = "The background worker is not available.".into();
         }
     }
 
     fn show_overwrite_confirmation(&mut self, ctx: &egui::Context) {
-        if !self.show_overwrite_dialog {
-            return;
-        }
+        if !self.show_overwrite_dialog { return; }
         let mut open = self.show_overwrite_dialog;
         let metadata_visibility = if cfg!(windows) {
             "Windows attempts a native System.Keywords write and read-back through the registered file property handler for each image. Microsoft documents JPEG and TIFF photo keyword paths; PNG/WebP visibility depends on the Windows property handler installed for that extension."
@@ -1600,80 +1189,25 @@ impl eframe::App for WdTaggerApp {
                 ui.selectable_value(&mut self.mode, Mode::Text, "TXT files");
                 ui.separator();
                 if self.mode == Mode::Images {
-                    if ui
-                        .add_enabled(
-                            !self.busy && !self.images.is_empty(),
-                            egui::Button::new("Generate tags"),
-                        )
-                        .clicked()
-                    {
-                        self.generate();
-                    }
-                    if ui
-                        .add_enabled(
-                            !self.busy && !self.selected_or_all_tagged_images().is_empty(),
-                            egui::Button::new("Create updated copies ZIP…"),
-                        )
-                        .clicked()
-                    {
-                        self.export_image_copies();
-                    }
-                    if ui
-                        .add_enabled(
-                            !self.busy && !self.selected_or_all_tagged_images().is_empty(),
-                            egui::Button::new("Export tag TXT ZIP…"),
-                        )
-                        .clicked()
-                    {
-                        self.export_image_tag_texts();
-                    }
-                    if ui
-                        .add_enabled(
-                            !self.busy && !self.selected_or_all_tagged_images().is_empty(),
-                            egui::Button::new("Overwrite original metadata…"),
-                        )
-                        .clicked()
-                    {
-                        self.show_overwrite_dialog = true;
-                    }
+                    if ui.add_enabled(!self.busy && !self.images.is_empty(), egui::Button::new("Generate tags")).clicked() { self.generate(); }
+                    if ui.add_enabled(!self.busy && !self.selected_or_all_tagged_images().is_empty(), egui::Button::new("Create updated copies ZIP…")).clicked() { self.export_image_copies(); }
+                    if ui.add_enabled(!self.busy && !self.selected_or_all_tagged_images().is_empty(), egui::Button::new("Export tag TXT ZIP…")).clicked() { self.export_image_tag_texts(); }
+                    if ui.add_enabled(!self.busy && !self.selected_or_all_tagged_images().is_empty(), egui::Button::new("Overwrite original metadata…")).clicked() { self.show_overwrite_dialog = true; }
                 } else {
-                    if ui
-                        .add_enabled(
-                            !self.busy && !self.texts.is_empty(),
-                            egui::Button::new("Process TXT files"),
-                        )
-                        .clicked()
-                    {
-                        self.process_texts();
-                    }
-                    if ui
-                        .add_enabled(
-                            !self.busy && self.texts.iter().any(|entry| entry.output.is_some()),
-                            egui::Button::new("Export TXT ZIP…"),
-                        )
-                        .clicked()
-                    {
-                        self.export_texts();
-                    }
+                    if ui.add_enabled(!self.busy && !self.texts.is_empty(), egui::Button::new("Process TXT files")).clicked() { self.process_texts(); }
+                    if ui.add_enabled(!self.busy && self.texts.iter().any(|entry| entry.output.is_some()), egui::Button::new("Export TXT ZIP…")).clicked() { self.export_texts(); }
                 }
-                if self.busy {
-                    ui.spinner();
-                }
+                if self.busy { ui.spinner(); }
             });
         });
 
-        if self.mode == Mode::Images {
-            self.show_image_queue(root_ui);
-        } else {
-            self.show_text_queue(root_ui);
-        }
+        if self.mode == Mode::Images { self.show_image_queue(root_ui); }
+        else { self.show_text_queue(root_ui); }
 
         egui::Panel::bottom("wd-status").show(root_ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label(&self.status);
-                if self.busy {
-                    ui.add(egui::ProgressBar::new(self.progress).desired_width(140.0));
-                }
+                if self.busy { ui.add(egui::ProgressBar::new(self.progress).desired_width(140.0)); }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let (label, color) = if self.inference_backend.starts_with("DirectML") {
                         ("● DirectML GPU", egui::Color32::from_rgb(105, 220, 145))
@@ -1709,12 +1243,10 @@ fn create_preview_thumbnail(image: &image::DynamicImage) -> image::RgbImage {
 
 fn egui_file_dialog_images() -> Option<Vec<PathBuf>> {
     rfd::FileDialog::new()
-        .add_filter(
-            "Supported images",
-            &["jpg", "jpeg", "jpe", "png", "tif", "tiff", "webp"],
-        )
+        .add_filter("Supported images", &["jpg", "jpeg", "jpe", "png", "tif", "tiff", "webp"])
         .pick_files()
 }
+
 
 #[cfg(test)]
 mod preview_tests {
@@ -1737,6 +1269,7 @@ mod preview_tests {
         assert_eq!(preview.height(), 80);
     }
 }
+
 
 #[cfg(all(test, windows))]
 mod explorer_path_tests {
