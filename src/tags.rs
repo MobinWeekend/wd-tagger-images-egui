@@ -44,6 +44,20 @@ pub fn format_tags(tags: &[String], separator: TagSeparator) -> String {
         .join(separator.as_str())
 }
 
+
+/// Ensures a non-SFW safety classification is the first generated tag.
+///
+/// The classification marker is intentionally reinserted after user edits so
+/// batch remove rules or manual editor changes cannot silently discard it.
+pub fn ensure_classification_tag_first(tags: &mut Vec<String>, classification_tag: Option<&str>) {
+    let Some(classification_tag) = classification_tag.map(str::trim).filter(|tag| !tag.is_empty()) else {
+        return;
+    };
+
+    tags.retain(|tag| !tag.eq_ignore_ascii_case(classification_tag));
+    tags.insert(0, classification_tag.to_owned());
+}
+
 pub fn parse_tag_input(value: &str) -> Vec<String> {
     parse_tags(value)
 }
@@ -107,6 +121,20 @@ mod tests {
     #[test]
     fn default_separator_remains_semicolon() {
         assert_eq!(TagSeparator::default(), TagSeparator::Semicolon);
+    }
+
+    #[test]
+    fn non_sfw_classification_is_first_and_unique() {
+        let mut tags = parse_tags("1girl;nsfw;blue hair;NSFW");
+        ensure_classification_tag_first(&mut tags, Some("nsfw"));
+        assert_eq!(tags, ["nsfw", "1girl", "blue hair"]);
+    }
+
+    #[test]
+    fn absent_classification_does_not_change_tags() {
+        let mut tags = parse_tags("1girl;blue hair");
+        ensure_classification_tag_first(&mut tags, None);
+        assert_eq!(tags, ["1girl", "blue hair"]);
     }
 
     #[test]

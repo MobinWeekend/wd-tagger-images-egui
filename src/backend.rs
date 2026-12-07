@@ -20,7 +20,7 @@ use ort::{
 };
 use reqwest::blocking::Client;
 
-use crate::tags::{TagSeparator, parse_tag_input};
+use crate::tags::{TagSeparator, ensure_classification_tag_first, parse_tag_input};
 use crate::worker::WorkerEvent;
 
 pub const MODEL_REPOSITORIES: &[&str] = &[
@@ -41,6 +41,9 @@ pub const MODEL_REPOSITORIES: &[&str] = &[
 const DEFAULT_MODEL: &str = "SmilingWolf/wd-eva02-large-tagger-v3";
 const MODEL_FILE: &str = "model.onnx";
 const LABEL_FILE: &str = "selected_tags.csv";
+const SAFETY_MODEL_REPOSITORY: &str = "OwenElliott/image-safety-classifier-s";
+const SAFETY_MODEL_RELATIVE_PATH: &str = "onnx/image-safety-classifier-s.onnx";
+const SAFETY_MODEL_INPUT_SIZE: u32 = 224;
 const KAOMOJIS: &[&str] = &[
     "0_0", "(o)_(o)", "+_+", "+_-", "._.", "<o>_<o>", "<|>_<|>", "=_=", ">_<",
     "3_3", "6_9", ">_o", "@_@", "^_^", "o_o", "u_u", "x_x", "|_|", "||_||",
@@ -57,6 +60,9 @@ pub struct TaggerSettings {
     pub append: String,
     pub remove: String,
     pub tag_separator: TagSeparator,
+    pub safety_nsfw_threshold: f32,
+    pub safety_extreme_threshold: f32,
+    pub safety_sfw_threshold: f32,
 }
 
 impl Default for TaggerSettings {
@@ -71,14 +77,64 @@ impl Default for TaggerSettings {
             append: String::new(),
             remove: String::new(),
             tag_separator: TagSeparator::Semicolon,
+            safety_nsfw_threshold: 0.62,
+            safety_extreme_threshold: 0.35,
+            safety_sfw_threshold: 0.70,
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SafetyCategory {
+    Sfw,
+    Sketchy,
+    Nsfw,
+    Extreme,
+}
+
+impl SafetyCategory {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Sfw => "SFW",
+            Self::Sketchy => "Sketchy",
+            Self::Nsfw => "NSFW",
+            Self::Extreme => "Extreme (gore)",
+        }
+    }
+
+    /// Canonical tag stored first for non-SFW classifications. SFW is omitted.
+    pub const fn tag(self) -> Option<&'static str> {
+        match self {
+            Self::Sfw => None,
+            Self::Sketchy => Some("sketchy"),
+            Self::Nsfw => Some("nsfw"),
+            Self::Extreme => Some("extreme_gore"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SafetyScores {
+    /// Probability of non-sexual graphic violence / gore (NSFL).
+    pub nsfl: f32,
+    /// Probability of sexually explicit or highly suggestive content.
+    pub nsfw: f32,
+    /// Probability of safe content.
+    pub sfw: f32,
+}
+
+#[derive(Debug, Clone)]
+pub struct SafetyAssessment {
+    pub category: SafetyCategory,
+    pub scores: SafetyScores,
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct ImageTagResult {
     pub tags: Vec<String>,
     pub rating: Option<(String, f32)>,
+    pub safety: Option<SafetyAssessment>,
+    pub safety_error: Option<String>,
     pub general_scores: Vec<(String, f32)>,
     pub character_scores: Vec<(String, f32)>,
 }
@@ -100,6 +156,14 @@ pub struct TaggerModel {
     input_size: usize,
     model_path: PathBuf,
     uses_directml: bool,
+    safety_model: Option<SafetyModel>,
+    safety_model_error: Option<String>,
+}
+
+struct SafetyModel {
+    session: Session,
+    model_path: PathBuf,
+    uses_directml: bool,
 }
 
 fn cache_root() -> PathBuf {
@@ -115,6 +179,16 @@ fn cache_root() -> PathBuf {
 /// and are also used by `TaggerModel::load` when constructing download paths.
 pub fn model_directory(repo: &str) -> PathBuf {
     cache_root().join(repo)
+}
+
+/// Cache directory for the independent SFW / NSFW / NSFL classifier.
+pub fn safety_model_directory() -> PathBuf {
+    model_directory(SAFETY_MODEL_REPOSITORY)
+}
+
+/// Full path of the cached ONNX content-safety classifier.
+pub fn safety_model_path() -> PathBuf {
+    safety_model_directory().join(SAFETY_MODEL_RELATIVE_PATH)
 }
 
 fn download_file(repo: &str, filename: &str, destination: &Path, tx: &Sender<WorkerEvent>) -> Result<()> {
@@ -228,9 +302,6 @@ fn create_inference_session(
 
     match directml_attempt {
         Ok(session) => {
-            let _ = tx.send(WorkerEvent::InferenceBackend(
-                "DirectML GPU (CPU fallback enabled)".into(),
-            ));
             Ok((session, true))
         }
         Err(directml_error) => {
@@ -238,9 +309,6 @@ fn create_inference_session(
                 "DirectML unavailable; switching to CPU inference. Reason: {directml_error:#}"
             )));
             let session = create_cpu_session(model_path, environment)?;
-            let _ = tx.send(WorkerEvent::InferenceBackend(
-                "CPU (DirectML initialization failed)".into(),
-            ));
             Ok((session, false))
         }
     }
@@ -257,9 +325,6 @@ fn create_inference_session(
         "DirectML is only available on Windows; using CPU inference on this platform.".into(),
     ));
     let session = create_cpu_session(model_path, environment)?;
-    let _ = tx.send(WorkerEvent::InferenceBackend(
-        "CPU (DirectML unsupported on this platform)".into(),
-    ));
     Ok((session, false))
 }
 
@@ -279,6 +344,156 @@ fn create_cpu_session(model_path: &Path, environment: &Environment) -> Result<Se
     builder.commit_from_file(model_path).map_err(|error| {
         anyhow::anyhow!("Could not load ONNX CPU model {}: {error}", model_path.display())
     })
+}
+
+impl SafetyModel {
+    fn load(tx: &Sender<WorkerEvent>, environment: &Environment) -> Result<Self> {
+        let model_path = safety_model_path();
+        let _ = tx.send(WorkerEvent::Progress(
+            "Preparing content-safety classifier (SFW / NSFW / gore)…".into(),
+        ));
+        download_file(
+            SAFETY_MODEL_REPOSITORY,
+            SAFETY_MODEL_RELATIVE_PATH,
+            &model_path,
+            tx,
+        )?;
+        let (session, uses_directml) = create_inference_session(&model_path, environment, tx)
+            .context("Could not initialize the content-safety ONNX model")?;
+
+        let input = session.inputs().first().context("Safety classifier has no input tensor")?;
+        let shape = input.dtype().tensor_shape().context("Safety classifier input is not a tensor")?;
+        if shape.len() != 4 {
+            bail!("Safety classifier expects a 4D NCHW input, got {shape:?}");
+        }
+        if shape[1] > 0 && shape[1] != 3 {
+            bail!("Safety classifier expects 3 RGB channels, got input shape {shape:?}");
+        }
+        if shape[2] > 0 && shape[2] != SAFETY_MODEL_INPUT_SIZE as i64
+            || shape[3] > 0 && shape[3] != SAFETY_MODEL_INPUT_SIZE as i64
+        {
+            bail!(
+                "Safety classifier expects {}x{} input, got {shape:?}",
+                SAFETY_MODEL_INPUT_SIZE,
+                SAFETY_MODEL_INPUT_SIZE
+            );
+        }
+
+        Ok(Self { session, model_path, uses_directml })
+    }
+
+    fn run_scores(&mut self, input: &Array4<f32>) -> Result<SafetyScores> {
+        let input_tensor = TensorRef::from_array_view(input.view())?;
+        let outputs = self.session.run(ort::inputs![input_tensor])?;
+        if outputs.len() == 0 {
+            bail!("Safety classifier returned no output tensor");
+        }
+        let output = &outputs[0];
+        let values = output.try_extract_array::<f32>()?;
+        let values = values.iter().copied().collect::<Vec<_>>();
+        if values.len() != 3 {
+            bail!("Safety classifier returned {} scores; expected NSFL, NSFW and SFW", values.len());
+        }
+        if values.iter().any(|value| !value.is_finite()) {
+            bail!("Safety classifier returned a non-finite score");
+        }
+        let probability_sum = values.iter().sum::<f32>();
+        if !(0.95..=1.05).contains(&probability_sum) {
+            bail!("Safety classifier output does not look like the documented softmax probabilities (sum: {probability_sum:.4})");
+        }
+
+        // The model card documents the ONNX output order as [NSFL, NSFW, SFW].
+        Ok(SafetyScores {
+            nsfl: values[0].clamp(0.0, 1.0),
+            nsfw: values[1].clamp(0.0, 1.0),
+            sfw: values[2].clamp(0.0, 1.0),
+        })
+    }
+
+    fn predict(&mut self, image: &RgbImage, environment: &Environment) -> Result<SafetyScores> {
+        let input = prepare_safety_input(image)?;
+        match self.run_scores(&input) {
+            Ok(scores) => Ok(scores),
+            Err(directml_error) if self.uses_directml => {
+                self.session = create_cpu_session(&self.model_path, environment)
+                    .context("DirectML safety inference failed and the CPU safety session could not be initialized")?;
+                self.uses_directml = false;
+                self.run_scores(&input).with_context(|| {
+                    format!("DirectML safety inference failed ({directml_error:#}); CPU retry also failed")
+                })
+            }
+            Err(error) => Err(error),
+        }
+    }
+}
+
+fn prepare_safety_input(image: &RgbImage) -> Result<Array4<f32>> {
+    // This classifier's published ONNX graph includes normalization and softmax.
+    // It expects a direct 224x224 RGB resize and float pixels in the 0..255 range.
+    let resized = image::imageops::resize(
+        image,
+        SAFETY_MODEL_INPUT_SIZE,
+        SAFETY_MODEL_INPUT_SIZE,
+        FilterType::Triangle,
+    );
+    let plane_size = (SAFETY_MODEL_INPUT_SIZE * SAFETY_MODEL_INPUT_SIZE) as usize;
+    let mut data = Vec::with_capacity(3 * plane_size);
+    for channel in 0..3 {
+        for pixel in resized.pixels() {
+            data.push(pixel[channel] as f32);
+        }
+    }
+    Array4::from_shape_vec(
+        (1, 3, SAFETY_MODEL_INPUT_SIZE as usize, SAFETY_MODEL_INPUT_SIZE as usize),
+        data,
+    )
+    .context("Could not construct content-safety model input tensor")
+}
+
+fn classify_safety(
+    rating: Option<&(String, f32)>,
+    scores: SafetyScores,
+    settings: &TaggerSettings,
+) -> SafetyCategory {
+    let (rating_name, rating_score) = rating
+        .map(|(name, score)| (name.to_ascii_lowercase(), *score))
+        .unwrap_or_default();
+
+    // NSFL takes precedence over sexual-content ratings: gore should not be
+    // hidden just because the same image also contains sexual content.
+    if scores.nsfl >= settings.safety_extreme_threshold {
+        return SafetyCategory::Extreme;
+    }
+
+    // The WD rating model is useful for anime / illustration content; the
+    // independent classifier helps generalize to photos, memes and other art.
+    if scores.nsfw >= settings.safety_nsfw_threshold
+        || (rating_name == "explicit" && rating_score >= 0.45)
+    {
+        return SafetyCategory::Nsfw;
+    }
+
+    if (matches!(rating_name.as_str(), "sensitive" | "questionable") && rating_score >= 0.25)
+        || rating_name == "explicit"
+        || scores.nsfw >= 0.25
+        || scores.nsfl >= 0.15
+        || scores.sfw < settings.safety_sfw_threshold
+    {
+        return SafetyCategory::Sketchy;
+    }
+
+    SafetyCategory::Sfw
+}
+
+fn combined_backend_label(tagger_directml: bool, safety_directml: Option<bool>) -> String {
+    match (tagger_directml, safety_directml) {
+        (true, Some(true)) => "DirectML GPU (tagging + safety classification)".into(),
+        (true, Some(false)) => "Mixed: DirectML tagging + CPU safety classification".into(),
+        (false, Some(true)) => "Mixed: CPU tagging + DirectML safety classification".into(),
+        (false, Some(false)) => "CPU (tagging + safety classification)".into(),
+        (true, None) => "DirectML GPU (safety classifier unavailable)".into(),
+        (false, None) => "CPU (safety classifier unavailable)".into(),
+    }
 }
 
 impl TaggerModel {
@@ -326,6 +541,24 @@ impl TaggerModel {
         }
         let input_size = input_height as usize;
 
+        // Safety classification is deliberately optional at runtime: if its
+        // download or initialization fails, descriptive tagging still works,
+        // and each image result clearly reports that safety classification is
+        // unavailable instead of silently treating the image as safe.
+        let (safety_model, safety_model_error) = match SafetyModel::load(tx, environment) {
+            Ok(model) => (Some(model), None),
+            Err(error) => {
+                let message = format!("Content-safety classifier unavailable: {error:#}");
+                let _ = tx.send(WorkerEvent::Progress(message.clone()));
+                (None, Some(message))
+            }
+        };
+
+        let _ = tx.send(WorkerEvent::InferenceBackend(combined_backend_label(
+            uses_directml,
+            safety_model.as_ref().map(|model| model.uses_directml),
+        )));
+
         Ok(Self {
             session,
             labels,
@@ -335,6 +568,8 @@ impl TaggerModel {
             input_size,
             model_path,
             uses_directml,
+            safety_model,
+            safety_model_error,
         })
     }
 
@@ -349,15 +584,13 @@ impl TaggerModel {
         Ok(scores.iter().copied().collect())
     }
 
-    fn prepare_input(&self, path: &Path) -> Result<Array4<f32>> {
-        let decoded = image::open(path).with_context(|| format!("Could not decode {}", path.display()))?;
-        let rgb = composite_on_white(decoded);
+    fn prepare_input(&self, rgb: &RgbImage) -> Result<Array4<f32>> {
         let (width, height) = rgb.dimensions();
         let max_side = width.max(height).max(1);
         let mut square = RgbImage::from_pixel(max_side, max_side, Rgb([255, 255, 255]));
         let x = (max_side - width) / 2;
         let y = (max_side - height) / 2;
-        image::imageops::replace(&mut square, &rgb, i64::from(x), i64::from(y));
+        image::imageops::replace(&mut square, rgb, i64::from(x), i64::from(y));
         let resized = image::imageops::resize(&square, self.input_size as u32, self.input_size as u32, FilterType::CatmullRom);
 
         // The upstream model consumes NHWC float32, RGB converted to BGR, range 0..255.
@@ -378,7 +611,10 @@ impl TaggerModel {
         environment: &Environment,
         tx: &Sender<WorkerEvent>,
     ) -> Result<ImageTagResult> {
-        let input = self.prepare_input(path)?;
+        let decoded = image::open(path).with_context(|| format!("Could not decode {}", path.display()))?;
+        let rgb = composite_on_white(&decoded);
+        drop(decoded);
+        let input = self.prepare_input(&rgb)?;
         let scores = match self.run_scores(&input) {
             Ok(scores) => scores,
             Err(directml_error) if self.uses_directml => {
@@ -387,9 +623,6 @@ impl TaggerModel {
                 )));
                 self.session = create_cpu_session(&self.model_path, environment)?;
                 self.uses_directml = false;
-                let _ = tx.send(WorkerEvent::InferenceBackend(
-                    "CPU (DirectML inference failed; CPU fallback active)".into(),
-                ));
                 self.run_scores(&input).with_context(|| {
                     format!("DirectML inference failed ({directml_error:#}); CPU retry also failed")
                 })?
@@ -402,6 +635,29 @@ impl TaggerModel {
         let score_for = |indices: &[usize]| indices.iter().filter_map(|&i| self.labels.get(i).map(|label| (label.name.clone(), scores[i]))).collect::<Vec<_>>();
 
         let rating = score_for(&self.ratings).into_iter().max_by(|a, b| a.1.total_cmp(&b.1));
+
+        let (safety, safety_error) = if let Some(safety_model) = self.safety_model.as_mut() {
+            match safety_model.predict(&rgb, environment) {
+                Ok(safety_scores) => (
+                    Some(SafetyAssessment {
+                        category: classify_safety(rating.as_ref(), safety_scores, settings),
+                        scores: safety_scores,
+                    }),
+                    None,
+                ),
+                Err(error) => (
+                    None,
+                    Some(format!("Safety classifier inference failed: {error:#}")),
+                ),
+            }
+        } else {
+            (None, self.safety_model_error.clone())
+        };
+
+        let _ = tx.send(WorkerEvent::InferenceBackend(combined_backend_label(
+            self.uses_directml,
+            self.safety_model.as_ref().map(|model| model.uses_directml),
+        )));
 
         let general_scores = score_for(&self.general);
         let character_scores = score_for(&self.characters);
@@ -456,17 +712,27 @@ impl TaggerModel {
         for tag in &prepend { push_tag(tag); }
         for (tag, _) in &sorted_general { push_tag(tag); }
         for tag in &append { push_tag(tag); }
+        drop(push_tag);
+
+        // The safety condition is a machine-readable tag and must remain first,
+        // ahead of characters, user-prepended tags, and model-generated tags.
+        let classification_tag = safety
+            .as_ref()
+            .and_then(|assessment| assessment.category.tag());
+        ensure_classification_tag_first(&mut tags, classification_tag);
 
         Ok(ImageTagResult {
             tags,
             rating,
+            safety,
+            safety_error,
             general_scores,
             character_scores,
         })
     }
 }
 
-fn composite_on_white(image: DynamicImage) -> RgbImage {
+fn composite_on_white(image: &DynamicImage) -> RgbImage {
     let rgba = image.to_rgba8();
     let mut rgb = RgbImage::new(rgba.width(), rgba.height());
     for (x, y, pixel) in rgba.enumerate_pixels() {
@@ -529,5 +795,93 @@ mod label_csv_tests {
         let error = parse_label(&row, 1, 2).unwrap_err().to_string();
         assert!(error.contains("not-a-number"));
         assert!(error.contains("integer category ID"));
+    }
+}
+
+#[cfg(test)]
+mod safety_classification_tests {
+    use super::{
+        SafetyCategory, SafetyScores, TaggerSettings, classify_safety,
+    };
+
+    fn rating(name: &str, score: f32) -> Option<(String, f32)> {
+        Some((name.to_owned(), score))
+    }
+
+    #[test]
+    fn non_sfw_categories_have_stable_first_tags_and_sfw_has_none() {
+        assert_eq!(SafetyCategory::Sfw.tag(), None);
+        assert_eq!(SafetyCategory::Sketchy.tag(), Some("sketchy"));
+        assert_eq!(SafetyCategory::Nsfw.tag(), Some("nsfw"));
+        assert_eq!(SafetyCategory::Extreme.tag(), Some("extreme_gore"));
+    }
+
+    #[test]
+    fn strong_nsfl_signal_is_extreme_even_when_rating_is_explicit() {
+        let settings = TaggerSettings::default();
+        let result = classify_safety(
+            rating("explicit", 0.95).as_ref(),
+            SafetyScores { nsfl: 0.82, nsfw: 0.12, sfw: 0.06 },
+            &settings,
+        );
+        assert_eq!(result, SafetyCategory::Extreme);
+    }
+
+    #[test]
+    fn strong_nsfw_signal_is_nsfw() {
+        let settings = TaggerSettings::default();
+        let result = classify_safety(
+            rating("general", 0.95).as_ref(),
+            SafetyScores { nsfl: 0.01, nsfw: 0.88, sfw: 0.11 },
+            &settings,
+        );
+        assert_eq!(result, SafetyCategory::Nsfw);
+    }
+
+    #[test]
+    fn sensitive_or_questionable_rating_is_sketchy() {
+        let settings = TaggerSettings::default();
+        let result = classify_safety(
+            rating("questionable", 0.82).as_ref(),
+            SafetyScores { nsfl: 0.01, nsfw: 0.10, sfw: 0.89 },
+            &settings,
+        );
+        assert_eq!(result, SafetyCategory::Sketchy);
+    }
+
+    #[test]
+    fn only_clear_safe_predictions_are_sfw() {
+        let settings = TaggerSettings::default();
+        let result = classify_safety(
+            rating("general", 0.96).as_ref(),
+            SafetyScores { nsfl: 0.01, nsfw: 0.03, sfw: 0.96 },
+            &settings,
+        );
+        assert_eq!(result, SafetyCategory::Sfw);
+    }
+
+    #[test]
+    fn ambiguous_predictions_are_not_promoted_to_sfw() {
+        let settings = TaggerSettings::default();
+        let result = classify_safety(
+            rating("general", 0.62).as_ref(),
+            SafetyScores { nsfl: 0.10, nsfw: 0.34, sfw: 0.56 },
+            &settings,
+        );
+        assert_eq!(result, SafetyCategory::Sketchy);
+    }
+
+    #[test]
+    fn safety_input_uses_documented_rgb_nchw_float_layout() {
+        use image::{Rgb, RgbImage};
+
+        let image = RgbImage::from_pixel(1, 1, Rgb([12, 34, 56]));
+        let input = super::prepare_safety_input(&image).unwrap();
+
+        assert_eq!(input.shape(), &[1, 3, 224, 224]);
+        assert_eq!(input[[0, 0, 0, 0]], 12.0);
+        assert_eq!(input[[0, 1, 0, 0]], 34.0);
+        assert_eq!(input[[0, 2, 0, 0]], 56.0);
+        assert!(input.iter().all(|value| (0.0..=255.0).contains(value)));
     }
 }
