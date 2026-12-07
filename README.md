@@ -1,3 +1,7 @@
+# This is a fork of https://github.com/avan06/wd-tagger-images
+But using rust and directml (for windows)
+With several changes to be useful for Jpeg viewer: github.com/MobinWeekend/Jpeg-Viewer 
+
 # WaifuDiffusion Tagger — Rust / egui
 
 A native desktop port of the uploaded batch WaifuDiffusion tagger. The interface is built with **egui/eframe 0.38.0** and image inference runs with ONNX Runtime on a background worker thread.
